@@ -1,0 +1,6 @@
+hudi-typescript
+Copyright 2026 The hudi-typescript authors
+
+This product reads and writes the table format of Apache Hudi
+(https://hudi.apache.org), a project of The Apache Software Foundation.
+Apache Hudi and Hudi are trademarks of The Apache Software Foundation.

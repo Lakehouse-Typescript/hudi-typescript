@@ -1,0 +1,37 @@
+name: Runtime tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          cache: npm
+      - run: npm ci
+      - name: Lint (warning only)
+        run: npm run lint
+        continue-on-error: true
+      - run: npm test
+      - name: Test packed package
+        run: |
+          staging=$(mktemp -d)
+          npm pack --pack-destination "$staging"
+          npm install --prefix "$staging/app" --ignore-scripts --no-audit --no-fund "$staging"/hudi-typescript-*.tgz
+          cp scripts/packed-smoke.mjs "$staging/app/"
+          cd "$staging/app" && node packed-smoke.mjs && npx hudi-typescript inspect trips
