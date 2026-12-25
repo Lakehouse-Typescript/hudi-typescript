@@ -240,6 +240,8 @@ export async function publish(context: WriteContext, transaction: Transaction, d
     if (!lock.isHeld()) {throw new HudiError('LOCK_TIMEOUT', `The lock of ${storage.location} was lost before commit ${instant} could complete`);}
     const completion = nextInstant(config.zone, timeline.latestTime);
     await complete(new TimelineWriter(storage, config), instant, action, completion, encodeCommit(action, details));
+    const after = timeline.with({ time: instant, action, state: 'completed', completionTime: completion, fileName: `${instant}_${completion}.${action}` });
+    context.onPublished?.({ context, timeline: after, metadata: metadata?.timeline });
   });
 }
 

@@ -18,7 +18,7 @@ import type { HudiStorage } from './storage.js';
 import { checkReadable, noTable, readTableConfig } from './table-config.js';
 import type { TableConfig } from './table-config.js';
 import { tableSchema } from './table-schema.js';
-import { isRecord } from './text.js';
+import { entriesOf, isRecord } from './text.js';
 import { loadTimeline } from './timeline.js';
 import type { Timeline } from './timeline.js';
 import { parseDate } from './values.js';
@@ -116,7 +116,8 @@ export class Snapshot {
     return this.allPartitions;
   }
 
-  private changedGroups(signal?: AbortSignal): NonNullable<Snapshot['changes']> {
+  /** File groups that commits replaced, and those with a pending compaction. */
+  changedGroups(signal?: AbortSignal): NonNullable<Snapshot['changes']> {
     if (!this.changes) {
       this.changes = Promise.all([replacedGroups(this.timeline, signal), pendingCompactions(this.timeline, signal)])
         .then(([replaced, compactions]) => ({ replaced, compactions }));
@@ -156,15 +157,16 @@ export class Snapshot {
   /** The slices that hold the table's rows, without those that cannot have a row for which the condition holds. */
   async slices({ condition, baseOnly, groups: wanted, signal }: SliceQuery = {}): Promise<FileSlice[]> {
     const { config, until } = this;
-    const all = wanted ? [...wanted.keys()] : await this.partitions(signal);
-    const partitions = condition ? all.filter((partition) => condition.match(partitionRanges(config, partition)) !== 'none') : all;
+    const isRelevant = (partition: string): boolean => !condition || condition.match(partitionRanges(config, partition)) !== 'none';
+    const partitions = (wanted ? [...wanted.keys()] : await this.partitions(signal)).filter(isRelevant);
     const [groups, { replaced, compactions }, cleaned] = await Promise.all([
       this.fileGroups(partitions, signal), this.changedGroups(signal), this.cleanedFiles(signal),
     ]);
     const isWanted = ({ partition, fileId }: { readonly partition: string; readonly fileId: string }): boolean =>
       wanted?.get(partition)?.has(fileId) ?? !wanted;
     const slices = visibleSlices(wanted ? groups.filter(isWanted) : groups, replaced, compactions, { until, baseOnly });
-    const missing = cleaned.filter((file) => isWanted(file) && partitions.includes(file.partition));
+    // A clean may have taken a whole partition.
+    const missing = cleaned.filter((file) => isWanted(file) && isRelevant(file.partition));
     if (missing.length > 0) {
       const older = await replacedGroups(this.timeline, signal, await this.timeline.archived());
       this.checkPresent(slices, missing, new Map([...older, ...replaced]));
@@ -209,9 +211,7 @@ export class Snapshot {
 }
 
 function removedFiles(details: unknown): (BaseFile | LogFile)[] {
-  const partitions = isRecord(details) ? details.partitionMetadata : undefined;
-  const entries = partitions instanceof Map ? [...partitions.values() as Iterable<unknown>] : isRecord(partitions) ? Object.values(partitions) : [];
-  return entries.flatMap((entry) => {
+  return entriesOf(isRecord(details) ? details.partitionMetadata : undefined).flatMap(([, entry]) => {
     if (!isRecord(entry) || !Array.isArray(entry.successDeleteFiles)) {return [];}
     const partition = String(entry.partitionPath ?? '');
     return entry.successDeleteFiles.map(String).flatMap((path) => parseDataFile(partition, path.slice(path.lastIndexOf('/') + 1), 0) ?? []);

@@ -105,7 +105,7 @@ async function write(
     if (key === 'schema' || key === 'latest_schema') {throw invalid(`metadata.${key} has a name that Hudi uses itself`);}
   }
   const extra = new Map(Object.entries(metadata));
-  const own: WriteContext = { ...context, given: new Map([...context.given, ...takeSettings(options)]), signal };
+  const own: WriteContext = { ...context, given: new Map([...context.given, ...takeSettings(options)]), signal, onProgress };
   return transact(own, startOf, async (transaction) => {
     onProgress?.({ operation: 'write', phase: 'planning', filesProcessed: 0 });
     const draft = await work({ transaction, writer: await TableWriter.for(transaction, context.merge, onProgress) });

@@ -1,4 +1,5 @@
 import { HudiError, invalid } from './errors.js';
+import { mapParallel } from './parallel.js';
 
 /** One direct child of a folder. */
 export interface StorageEntry {
@@ -80,6 +81,17 @@ export function checkKey(key: string): string {
     throw invalid(`Invalid storage key: ${JSON.stringify(key)}`);
   }
   return key;
+}
+
+/** @internal Removes many files, whether they exist or not. */
+export async function removeFiles(storage: WritableStorage, keys: readonly string[], signal?: AbortSignal, onRemoved?: (count: number) => void): Promise<void> {
+  const size = 1000;
+  for (let start = 0; start < keys.length; start += size) {
+    signal?.throwIfAborted();
+    const batch = keys.slice(start, start + size);
+    if (storage.removeMany) {await storage.removeMany(batch, signal);} else {await mapParallel(batch, 32, (key) => storage.remove(key, signal));}
+    onRemoved?.(start + batch.length);
+  }
 }
 
 /** @internal Joins key parts and skips empty ones. */

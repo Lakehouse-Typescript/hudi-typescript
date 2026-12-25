@@ -4,6 +4,7 @@ import { corrupt } from './errors.js';
 import { baseFileName, logFileName } from './file-names.js';
 import { shardOf } from './hash.js';
 import { writeHFile } from './hfile.js';
+import type { HFileEntry } from './hfile.js';
 import { compareUtf8 } from './bytes.js';
 import { encodeDeleteBlock, encodeKeyedBlock, joinBlocks } from './log-write.js';
 import { ALL_PARTITIONS_KEY, encodeMetadata, MetadataKind, metadataSchemaText } from './metadata-record.js';
@@ -40,21 +41,22 @@ function groupId(index: number, partition: string, dataPartition?: string): stri
   return `${indexGroupPrefix(partition, dataPartition)}${String(index).padStart(4, '0')}-0`;
 }
 
-const token = '0-0-0';
+/** @internal */
+export const token = '0-0-0';
 const blockSize = 1 << 20;
 /** Commits that build a part of the metadata table come before all others. */
 const startInstant = (index: number): string => String(index).padStart(17, '0');
 
-function statOf(partition: string, fileId: string, name: string, size: number, rows: number): WriteStat {
+/** @internal What a commit says about a file with rows of the metadata table. */
+export function indexStat(partition: string, fileId: string, name: string, size: number, rows: number): WriteStat {
   return {
     fileId, path: `${partition}/${name}`, partitionPath: partition, numWrites: rows, numDeletes: 0, numUpdateWrites: 0, numInserts: rows,
     totalWriteBytes: size, fileSizeInBytes: size,
   };
 }
 
-/** @internal A base file of the metadata table. */
-export function encodeIndexFile(records: Iterable<readonly [string, Uint8Array]>): Promise<Uint8Array> {
-  const entries = Array.from(records, ([key, value]) => ({ key, value })).sort((left, right) => compareUtf8(left.key, right.key));
+/** @internal A base file of the metadata table. The entries are sorted by key. */
+export function encodeIndexFile(entries: Iterable<HFileEntry>): Promise<Uint8Array> {
   return writeHFile(entries, { compression: 'gzip', blockSize, fileInfo: new Map([['schema', encodeUtf8(metadataSchemaText)]]) });
 }
 
@@ -91,7 +93,7 @@ export function fileListRecords(sizes: ReadonlyMap<string, ReadonlyMap<string, n
 /** @internal Writes to the table inside a table that lists its files and holds its indexes. Callers hold the table's lock. */
 export class MetadataWriter {
   readonly storage: WritableStorage;
-  private readonly timeline: TimelineWriter;
+  readonly timeline: TimelineWriter;
 
   constructor(storage: WritableStorage, config: TableConfig) {
     this.storage = requireWritable(subStorage(storage, METADATA_FOLDER));
@@ -120,9 +122,9 @@ export class MetadataWriter {
       const stats = await mapParallel(shards, 8, async (rows, shard) => {
         const fileId = groupId(shard, partition, dataPartition);
         const name = baseFileName(fileId, token, instant, 'hfile');
-        const contents = await encodeIndexFile(rows);
+        const contents = await encodeIndexFile(rows.map(([key, value]) => ({ key, value })).sort((left, right) => compareUtf8(left.key, right.key)));
         await this.storage.replace(`${partition}/${name}`, contents);
-        return { ...statOf(partition, fileId, name, contents.length, rows.length), baseFile: name };
+        return { ...indexStat(partition, fileId, name, contents.length, rows.length), baseFile: name };
       });
       await this.finish(instant, new Map([[partition, stats]]));
     }
@@ -183,7 +185,7 @@ export class MetadataWriter {
       const name = logFileName(fileId, instant, 1, token);
       await this.storage.replace(`${partition}/${name}`, contents);
       (stats.get(partition) as WriteStat[]).push({
-        ...statOf(partition, fileId, name, contents.length, records.size), numInserts: 0, numUpdateWrites: records.size, numDeletes: deleted.length,
+        ...indexStat(partition, fileId, name, contents.length, records.size), numInserts: 0, numUpdateWrites: records.size, numDeletes: deleted.length,
         logVersion: 1, logOffset: 0, logFiles: [name],
       });
     });

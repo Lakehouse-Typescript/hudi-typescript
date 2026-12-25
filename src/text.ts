@@ -73,3 +73,9 @@ export function compareBytes(left: Uint8Array, right: Uint8Array): number {
   }
   return left.length - right.length;
 }
+
+/** @internal The entries of a map from a file, whose reader may have made an object of it. */
+export function entriesOf(value: unknown): [string, unknown][] {
+  if (value instanceof Map) {return [...value as Map<string, unknown>];}
+  return isRecord(value) ? Object.entries(value) : [];
+}

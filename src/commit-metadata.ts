@@ -1,7 +1,7 @@
 import { readAvro } from 'avro-type';
 import { corrupt, HudiError } from './errors.js';
 import type { StoredInstant } from './instant.js';
-import { decodeUtf8, isRecord } from './text.js';
+import { decodeUtf8, entriesOf, isRecord } from './text.js';
 import type { Timeline } from './timeline.js';
 
 /** @internal What a write did to one file. */
@@ -56,11 +56,6 @@ export function decodeInstantFile(bytes: Uint8Array): unknown {
   }
   if (bytes.length === 0) {return undefined;}
   try {return JSON.parse(decodeUtf8(bytes)) as unknown;} catch (error) {throw corrupt('A timeline file is not valid JSON', error);}
-}
-
-function entriesOf(value: unknown): [string, unknown][] {
-  if (value instanceof Map) {return [...value as Map<string, unknown>];}
-  return isRecord(value) ? Object.entries(value) : [];
 }
 
 const count = (value: unknown): number => value === null || value === undefined ? 0 : Number(value);

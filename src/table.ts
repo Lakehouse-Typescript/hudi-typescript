@@ -1,3 +1,5 @@
+import { clean } from './cleaning.js';
+import type { CleanOptions } from './cleaning.js';
 import { cluster } from './clustering.js';
 import type { ClusterOptions } from './clustering.js';
 import { compact } from './compaction.js';
@@ -5,19 +7,23 @@ import type { CompactOptions } from './compaction.js';
 import { writeNewTable } from './create-table.js';
 import type { CreateTableOptions } from './create-table.js';
 import { FileStorage } from './fs-storage.js';
+import { maintain } from './maintenance.js';
 import { openState } from './open.js';
 import type { OpenOptions } from './open.js';
 import { append, deletePartitions, deleteRows, overwrite, update, upsert } from './operations.js';
 import type { AppendOptions, DeleteOptions, OverwriteOptions, UpdateOptions, UpsertOptions, WriteOptions } from './operations.js';
 import type { TimeInput } from './read-options.js';
+import { deleteSavepoint, listSavepoints, savepoint } from './savepoints.js';
+import type { HudiSavepoint, SavepointOptions } from './savepoints.js';
 import type { HudiRow, HudiWriteRow, Row } from './schema-builder.js';
 import type { HudiStruct } from './schema.js';
+import type { ServiceOptions } from './service.js';
 import { takeSettings } from './settings.js';
 import type { HudiStorage } from './storage.js';
 import { HudiTableReader } from './table-read.js';
 import type { TableState } from './table-read.js';
 import type { RowSource } from './write-batch.js';
-import type { WriteContext } from './write-context.js';
+import type { Published, WriteContext } from './write-context.js';
 
 /** Where a table is: a folder, a `file:` URL, or a storage such as `new S3Storage(…)`. */
 export type TableLocation = string | URL | HudiStorage;
@@ -37,7 +43,13 @@ export class HudiTable<RowType extends object = Row, WriteRow extends object = R
   /** Runs a write and returns the table as it is then. */
   private async write(options: { readonly signal?: AbortSignal } | undefined, run: (context: WriteContext) => Promise<unknown>): Promise<HudiTable<RowType, WriteRow>> {
     const { snapshot: { storage }, merge, given, lock } = this._state;
-    await run({ storage, merge, given, lock });
+    let published: Published | undefined;
+    await run({ storage, merge, given, lock, onPublished: (state) => {published = state;} });
+    // A service that runs as a part of the upkeep is a commit of its own.
+    for (let next = published as Published | undefined; next; next = published) {
+      published = undefined;
+      await maintain(next);
+    }
     return this.latest({ signal: options?.signal });
   }
 
@@ -74,6 +86,26 @@ export class HudiTable<RowType extends object = Row, WriteRow extends object = R
   /** Merges the log files of a merge-on-read table into new base files, which makes reads faster. */
   compact(options?: CompactOptions<WriteRow>): Promise<HudiTable<RowType, WriteRow>> {
     return this.write(options, (context) => compact(context, options as CompactOptions));
+  }
+
+  /** Removes older files that no reader needs any more. Writes do this on their own, unless `hoodie.clean.automatic` is false. */
+  clean(options?: CleanOptions): Promise<HudiTable<RowType, WriteRow>> {
+    return this.write(options, (context) => clean(context, options));
+  }
+
+  /** Keeps the files of a commit until the savepoint is deleted, so that the table can be read and restored as it is now. */
+  savepoint(options?: SavepointOptions): Promise<HudiTable<RowType, WriteRow>> {
+    return this.write(options, (context) => savepoint(context, options));
+  }
+
+  /** The savepoints of the table, oldest first. */
+  savepoints({ signal }: { readonly signal?: AbortSignal | undefined } = {}): Promise<HudiSavepoint[]> {
+    return listSavepoints(this._state.snapshot.timeline, signal);
+  }
+
+  /** Deletes a savepoint, which is given by its instant. Its files go with the next clean. */
+  deleteSavepoint(instant: TimeInput, options?: ServiceOptions): Promise<HudiTable<RowType, WriteRow>> {
+    return this.write(options, (context) => deleteSavepoint(context, instant, options));
   }
 
   /** Joins small files into bigger ones, and sorts rows by columns that filters use. */

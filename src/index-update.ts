@@ -3,6 +3,7 @@ import { statFileName } from './conflicts.js';
 import { statsVersion } from './create-table.js';
 import type { Draft, WrittenFile } from './draft.js';
 import { UnsupportedHudiFeatureError } from './errors.js';
+import { parseDataFile } from './file-names.js';
 import type { FileSlice } from './file-view.js';
 import { groupKey } from './file-view.js';
 import type { IndexDefinitions } from './index-definitions.js';
@@ -74,6 +75,30 @@ export async function indexChanges(update: IndexUpdate): Promise<IndexChanges[]>
   if (metadata.has(MetadataPartition.partitionStats)) {changes.push({ partition: MetadataPartition.partitionStats, records: await partitionRecords(update) });}
   if (metadata.has(MetadataPartition.bloomFilters)) {changes.push({ partition: MetadataPartition.bloomFilters, records: bloomRecords(update) });}
   if (metadata.has(MetadataPartition.recordIndex)) {changes.push(...await keyChanges(update, config));}
+  return changes;
+}
+
+/** @internal The changes to the metadata table that go with the removal of files, by partition, and of whole partitions. */
+export function removalChanges(
+  files: ReadonlyMap<string, readonly string[]>, dropped: ReadonlySet<string>, metadata: MetadataTable, fields: readonly HudiField[], instant: string,
+): IndexChanges[] {
+  const changes: IndexChanges[] = [{
+    partition: MetadataPartition.files, records: fileListRecords(new Map(Array.from(files, ([partition, names]) => [partition, new Map(names.map((name) => [name, undefined]))])), dropped),
+  }];
+  const named = [...files].flatMap(([partition, names]) => names.map((name) => ({ partition, name, file: parseDataFile(partition, name, 0) })));
+  if (metadata.has(MetadataPartition.columnStats)) {
+    const own = named.filter(({ file }) => file && !(file.kind === 'log' && file.cdc));
+    changes.push({
+      partition: MetadataPartition.columnStats, records: new Map(own.flatMap(({ partition, name }) => fields.map((field) =>
+        [columnStatsKey(partition, name, field.name), { kind: MetadataKind.columnStats, stats: droppedStats(name, field.name) }] as const))),
+    });
+  }
+  if (metadata.has(MetadataPartition.bloomFilters)) {
+    changes.push({
+      partition: MetadataPartition.bloomFilters, records: new Map(named.filter(({ file }) => file?.kind === 'base').map(({ partition, name }) =>
+        [bloomFilterKey(partition, name), { kind: MetadataKind.bloomFilter, bloomFilter: { type: '', instant, bytes: new Uint8Array(), deleted: true } }] as const)),
+    });
+  }
   return changes;
 }
 

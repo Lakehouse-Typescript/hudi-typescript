@@ -24,7 +24,7 @@ import { pendingPlans, runPlan, schedule, serviceContext } from './service.js';
 import type { Planning, ServiceOptions } from './service.js';
 import type { Settings } from './settings.js';
 import type { Snapshot } from './snapshot.js';
-import { isRecord } from './text.js';
+import { entriesOf, isRecord } from './text.js';
 import { encodeInstantFile } from './timeline-write.js';
 import type { Transaction } from './transaction.js';
 import { gather } from './write-batch.js';
@@ -152,13 +152,13 @@ function parsePlan(value: unknown): { groups: CompactionOperation[][]; params: R
       baseInstant: '', partition: text(slice.partitionPath), fileId: text(slice.fileId), baseFile: text(slice.dataFilePath) || undefined,
       logFiles: Array.isArray(slice.deltaFilePaths) ? slice.deltaFilePaths.map(String) : [],
     })));
-  const params = isRecord(plan.strategy) && plan.strategy.strategyParams instanceof Map ? plan.strategy.strategyParams as Map<string, unknown> : new Map<string, unknown>();
-  return { groups, params: new Map(Array.from(params, ([key, value_]) => [key, String(value_)])) };
+  const params = isRecord(plan.strategy) ? entriesOf(plan.strategy.strategyParams) : [];
+  return { groups, params: new Map(params.map(([key, setting]) => [key, String(setting)])) };
 }
 
 const parallelGroups = 2;
 
-async function carryOut(context: WriteContext, transaction: Transaction, plan: unknown, { onProgress }: ServiceOptions): Promise<Draft> {
+async function carryOut(context: WriteContext, transaction: Transaction, plan: unknown): Promise<Draft> {
   const { config, snapshot, definitions, signal } = transaction;
   const { schema } = snapshot;
   const { groups, params } = parsePlan(plan);
@@ -187,7 +187,7 @@ async function carryOut(context: WriteContext, transaction: Transaction, plan: u
     replaced.set(first.partition, [...replaced.get(first.partition) ?? [], ...slices.map(({ fileId }) => fileId)]);
     done++;
     rowsProcessed += moved.files.reduce((sum, { stat }) => sum + stat.numWrites, 0);
-    onProgress?.({ operation: 'cluster', phase: 'writing', filesProcessed: done, filesTotal: groups.length, rowsProcessed });
+    context.onProgress?.({ operation: 'cluster', phase: 'writing', filesProcessed: done, filesTotal: groups.length, rowsProcessed });
   });
   return { files, added, replaced };
 }
@@ -231,9 +231,9 @@ async function checkUnchanged(now: Snapshot, plan: unknown, time: string, signal
 /** @internal Writes the rows of file groups into new ones, which are bigger or sorted. Plans that others left come first. */
 export async function cluster(context: WriteContext, options: ClusterOptions = {}): Promise<void> {
   const own = serviceContext(context, { ...clusterSettings(options), ...options });
-  const { signal, onProgress } = options;
+  const { signal, onProgress } = own;
   const run = (time: string): Promise<boolean> => runPlan(own, 'clustering', time, async (transaction, plan) => ({
-    draft: await carryOut(own, transaction, plan, options),
+    draft: await carryOut(own, transaction, plan),
     completion: { action: 'replacecommit', operation: 'CLUSTER', check: (now) => checkUnchanged(now, plan, time, signal) },
   }), false);
   onProgress?.({ operation: 'cluster', phase: 'planning', filesProcessed: 0 });

@@ -6,7 +6,7 @@ import { GroupWriter } from './data-writer.js';
 import type { WrittenFile } from './draft.js';
 import { corrupt } from './errors.js';
 import { groupKey, pendingCompactions } from './file-view.js';
-import type { FileSlice } from './file-view.js';
+import type { FileGroup, FileSlice } from './file-view.js';
 import { statisticsFields } from './index-update.js';
 import { mapParallel } from './parallel.js';
 import { partitionFolders } from './partition-names.js';
@@ -35,6 +35,17 @@ export function sliceMetrics({ base, logs }: FileSlice): Map<string, number> {
   ]);
 }
 
+/** @internal The file of a requested compaction. */
+export function compactionPlan(slices: readonly FileSlice[]): Uint8Array {
+  return encodeInstantFile('compactionPlan', {
+    operations: slices.map((slice) => ({
+      baseInstantTime: slice.instant, deltaFilePaths: slice.logs.map(({ name }) => name), dataFilePath: slice.base?.name ?? null, fileId: slice.fileId,
+      partitionPath: slice.partition, metrics: sliceMetrics(slice), bootstrapFilePath: null,
+    })),
+    extraMetadata: new Map(), version: 2, preserveHoodieMetadata: false, missingSchedulePartitions: [],
+  });
+}
+
 /** Chooses the slices with log files, those with the largest logs first. */
 async function planCompaction({ snapshot, settings }: Planning, wanted: Iterable<string | object> | undefined, signal: AbortSignal | undefined): Promise<Uint8Array | undefined> {
   const { timeline, schema } = snapshot;
@@ -55,18 +66,17 @@ async function planCompaction({ snapshot, settings }: Planning, wanted: Iterable
     left -= metrics.get('TOTAL_IO_MB') ?? 0;
     return fits;
   });
-  if (chosen.length === 0) {return undefined;}
-  return encodeInstantFile('compactionPlan', {
-    operations: chosen.map(({ slice: { partition, fileId, instant, base, logs }, metrics }) => ({
-      baseInstantTime: instant, deltaFilePaths: logs.map(({ name }) => name), dataFilePath: base?.name ?? null, fileId, partitionPath: partition, metrics, bootstrapFilePath: null,
-    })),
-    extraMetadata: new Map(), version: 2, preserveHoodieMetadata: false, missingSchedulePartitions: [],
-  });
+  return chosen.length > 0 ? compactionPlan(chosen.map(({ slice }) => slice)) : undefined;
 }
 
 /** @internal The files that a plan names, as they are in the table. */
-export async function plannedSlice(snapshot: Snapshot, { partition, fileId, baseInstant, baseFile, logFiles }: CompactionOperation, signal: AbortSignal | undefined): Promise<FileSlice> {
-  const slices = (await snapshot.fileGroups([partition], signal)).filter((group) => group.fileId === fileId).flatMap((group) => group.slices);
+export async function plannedSlice(snapshot: Snapshot, operation: CompactionOperation, signal: AbortSignal | undefined): Promise<FileSlice> {
+  return filesOfPlan(await snapshot.fileGroups([operation.partition], signal), operation);
+}
+
+/** @internal The files that a plan names, among these file groups. */
+export function filesOfPlan(groups: readonly FileGroup[], { partition, fileId, baseInstant, baseFile, logFiles }: CompactionOperation): FileSlice {
+  const slices = groups.filter((group) => group.fileId === fileId && group.partition === partition).flatMap((group) => group.slices);
   const nameOf = (path: string): string => path.slice(path.lastIndexOf('/') + 1);
   const base = baseFile ? slices.find((slice) => slice.base?.name === nameOf(baseFile))?.base : undefined;
   const all = new Map(slices.flatMap(({ logs }) => logs).map((log) => [log.name, log]));
@@ -77,7 +87,7 @@ export async function plannedSlice(snapshot: Snapshot, { partition, fileId, base
 
 const parallelGroups = 4;
 
-async function carryOut(context: WriteContext, transaction: Transaction, plan: unknown, { onProgress }: ServiceOptions): Promise<{ files: WrittenFile[]; compacts: Map<string, ReadonlySet<string>> }> {
+async function carryOut(context: WriteContext, transaction: Transaction, plan: unknown): Promise<{ files: WrittenFile[]; compacts: Map<string, ReadonlySet<string>> }> {
   const { settings, config, snapshot, definitions, signal } = transaction;
   const { schema } = snapshot;
   const operations = parseCompactionPlan(plan);
@@ -89,7 +99,7 @@ async function carryOut(context: WriteContext, transaction: Transaction, plan: u
     const file = await writer.compact(slice);
     compacts.set(groupKey(slice.partition, slice.fileId), new Set([...slice.base ? [slice.base.name] : [], ...slice.logs.map(({ name }) => name)]));
     rowsProcessed += file.stat.numWrites;
-    onProgress?.({ operation: 'compact', phase: 'writing', filesProcessed: compacts.size, filesTotal: operations.length, rowsProcessed });
+    context.onProgress?.({ operation: 'compact', phase: 'writing', filesProcessed: compacts.size, filesTotal: operations.length, rowsProcessed });
     return file;
   });
   return { files, compacts };
@@ -98,9 +108,9 @@ async function carryOut(context: WriteContext, transaction: Transaction, plan: u
 /** @internal Merges log files into new base files. Plans that others left come first. */
 export async function compact(context: WriteContext, options: CompactOptions = {}): Promise<void> {
   const own = serviceContext(context, options);
-  const { signal, onProgress } = options;
+  const { signal, onProgress } = own;
   const run = (time: string): Promise<boolean> => runPlan(own, 'compaction', time, async (transaction, plan) => {
-    const { files, compacts } = await carryOut(own, transaction, plan, options);
+    const { files, compacts } = await carryOut(own, transaction, plan);
     return { draft: { files, compacts }, completion: { action: 'commit', operation: 'COMPACT', compacted: true, check: async () => undefined } };
   }, true);
   onProgress?.({ operation: 'compact', phase: 'planning', filesProcessed: 0 });

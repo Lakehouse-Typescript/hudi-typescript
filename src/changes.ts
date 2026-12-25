@@ -2,6 +2,7 @@ import { compileRecordDecoder } from './avro-binary.js';
 import { openBaseFile } from './base-file.js';
 import { commitMetadata } from './commit-metadata.js';
 import type { WriteStat } from './commit-metadata.js';
+import { HudiError } from './errors.js';
 import { parseDataFile } from './file-names.js';
 import type { LogFile } from './file-names.js';
 import type { FileSlice } from './file-view.js';
@@ -172,7 +173,12 @@ class CommitChanges {
     });
     const [first] = files;
     if (!first) {return undefined;}
-    const blocksOf = (file: LogFile) => readLogBlocks(storageSource(storage, file.path, file.size, signal));
+    async function* blocksOf(file: LogFile): ReturnType<typeof readLogBlocks> {
+      try {yield* readLogBlocks(storageSource(storage, file.path, file.size, signal));} catch (error) {
+        if (!(error instanceof HudiError) || error.code !== 'FILE_NOT_FOUND') {throw error;}
+        throw new HudiError('SNAPSHOT_UNAVAILABLE', `A clean removed the changes of commit ${time}. Read them from a later instant on`, { cause: error });
+      }
+    }
     for await (const block of blocksOf(first)) {
       if (block.kind === 'cdc' && !['before', 'after'].every((name) => fieldOf(blockSchema(block), name))) {return undefined;}
       break;

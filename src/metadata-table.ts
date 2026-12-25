@@ -12,7 +12,7 @@ import type { StoredInstant } from './instant.js';
 import { decodeDeletes, Header } from './log-format.js';
 import { scanLogs } from './log-scan.js';
 import {
-  ALL_PARTITIONS_KEY, bloomFilterKey, columnStatsKey, metadataDecoder, metadataSchemaText, partitionName, partitionStatsKey,
+  ALL_PARTITIONS_KEY, bloomFilterKey, columnStatsKey, encodeMetadata, metadataDecoder, metadataSchemaText, partitionName, partitionStatsKey,
   secondaryPrefix, splitSecondaryKey,
 } from './metadata-record.js';
 import type { ColumnStats, FileInfo, MetadataRecord, RecordLocation, StatValue, StoredBloomFilter } from './metadata-record.js';
@@ -22,15 +22,14 @@ import { escapeGroupName } from './partition-path.js';
 import { storageSource } from './parquet-read.js';
 import { subStorage } from './sub-storage.js';
 import { readTableConfig } from './table-config.js';
-import { decodeUtf8, isRecord } from './text.js';
-import { loadTimeline } from './timeline.js';
+import { decodeUtf8, entriesOf, isRecord } from './text.js';
+import { FIRST_INSTANTS, loadTimeline } from './timeline.js';
 import type { Timeline } from './timeline.js';
 import { decodeUnscaled } from './values.js';
 
 /** @internal */
 export const METADATA_FOLDER = '.hoodie/metadata';
 /** Commits that build a metadata table start with it. */
-const firstInstants = '00000000000000';
 const endOfTime = '99999999999999999';
 
 /** @internal Partitions of a metadata table. Those of secondary and expression indexes have the index name behind a prefix. */
@@ -96,6 +95,12 @@ function combineFiles(older: ReadonlyMap<string, FileInfo>, newer: ReadonlyMap<s
   return files;
 }
 
+/** A row without what it says about things that are gone, which only matters as long as older rows are there. */
+function withoutDeleted(row: MetadataRecord): MetadataRecord | undefined {
+  if (row.files) {return { ...row, files: new Map([...row.files].filter(([, { deleted }]) => !deleted)) };}
+  return row.stats?.deleted || row.bloomFilter?.deleted || row.secondary?.deleted ? undefined : row;
+}
+
 const groupPrefixes: Readonly<Record<string, string>> = {
   [MetadataPartition.files]: 'files-', [MetadataPartition.columnStats]: 'col-stats-', [MetadataPartition.partitionStats]: 'partition-stats-',
   [MetadataPartition.bloomFilters]: 'bloom-filters-', [MetadataPartition.recordIndex]: 'record-index-',
@@ -153,9 +158,7 @@ export async function undoneInstants(timeline: Timeline, instant: StoredInstant,
     const target = isRecord(plan) && isRecord(plan.instantToRollback) ? plan.instantToRollback.commitTime : undefined;
     return typeof target === 'string' ? [target] : [];
   }
-  const rollbacks = instant.action === 'rollback' ? [details]
-    : (details.hoodieRestoreMetadata instanceof Map ? [...details.hoodieRestoreMetadata.values() as Iterable<unknown>]
-      : isRecord(details.hoodieRestoreMetadata) ? Object.values(details.hoodieRestoreMetadata) : []).flat() as unknown[];
+  const rollbacks = instant.action === 'rollback' ? [details] : entriesOf(details.hoodieRestoreMetadata).flatMap(([, own]) => own);
   return rollbacks.flatMap((rollback) => isRecord(rollback) && Array.isArray(rollback.commitsRollback) ? rollback.commitsRollback.map(String) : []);
 }
 
@@ -188,6 +191,9 @@ export class MetadataTable {
   has(partition: string): boolean {
     return this.partitions.includes(partition);
   }
+
+  /** Whether readers of the table take the rows of a commit into account. */
+  counts(instant: string): boolean {return this.within(instant);}
 
   /** The file groups of a partition, in the order in which keys are spread over them. */
   groups(partition: string): Promise<readonly FileSlice[]> {
@@ -259,6 +265,35 @@ export class MetadataTable {
       }
     }
     return rows;
+  }
+
+  /** What a new base file for a file group holds, sorted by key. */
+  async contents(slice: FileSlice): Promise<{ readonly key: string; readonly value: Uint8Array }[]> {
+    const [base, logs] = await Promise.all([this.base(slice), this.logRows(slice)]);
+    const schema = base?.fileInfo.get(HFILE_SCHEMA_KEY);
+    const text = schema ? decodeUtf8(schema) : metadataSchemaText;
+    const decode = metadataDecoder(text);
+    const updates: [string, MetadataRecord | undefined][] = [];
+    const changed = new Set<string>();
+    for (const { file, decode: read, deleted } of logs) {
+      for (const key of deleted ?? []) {updates.push([key, undefined]); changed.add(key);}
+      if (file && read) {for (const row of await readRows(file, read, {})) {updates.push(row); changed.add(row[0]);}}
+    }
+    const entries: { key: string; value: Uint8Array }[] = [];
+    const rows: Rows = new Map();
+    if (base) {
+      for await (const batch of base.entryBatches()) {
+        for (const { key, value } of batch) {
+          if (changed.has(key)) {rows.set(key, decode(value));} else {entries.push({ key, value: text === metadataSchemaText ? value.slice() : encodeMetadata(decode(value)) });}
+        }
+      }
+    }
+    for (const [key, row] of updates) {rows.set(key, row && combineMetadata(rows.get(key), row));}
+    for (const [key, row] of rows) {
+      const kept = row && withoutDeleted(row);
+      if (kept) {entries.push({ key, value: encodeMetadata(kept) });}
+    }
+    return entries.sort((left, right) => compareUtf8(left.key, right.key));
   }
 
   /** Finds rows by their keys. Rows that do not exist are not in the result. */
@@ -400,7 +435,7 @@ async function validInstants(data: Timeline, metadata: Timeline, signal?: AbortS
   let compacted = '';
   for (const { time, action, state } of metadata.instants) {
     if (state !== 'completed') {continue;}
-    if (action === 'deltacommit' ? time.startsWith(firstInstants) || !pending.has(time) : action === 'rollback' || action === 'restore') {valid.add(time);}
+    if (action === 'deltacommit' ? time.startsWith(FIRST_INSTANTS) || !pending.has(time) : action === 'rollback' || action === 'restore') {valid.add(time);}
     if (action === 'commit' && time > compacted) {compacted = time;}
   }
   const undone = data.instants.filter(({ time, action, state }) =>

@@ -27,7 +27,7 @@ export type PlannedAction = 'compaction' | 'clustering';
 
 /** @internal */
 export function serviceContext(context: WriteContext, options: ServiceOptions): WriteContext {
-  return { ...context, given: new Map([...context.given, ...takeSettings(options)]), signal: options.signal };
+  return { ...context, given: new Map([...context.given, ...takeSettings(options)]), signal: options.signal, onProgress: options.onProgress };
 }
 
 /** @internal What a plan is made from. The caller holds the table's lock. */

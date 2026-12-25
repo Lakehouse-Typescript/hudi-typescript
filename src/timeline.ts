@@ -1,5 +1,5 @@
 import { compileDecoder } from './avro-binary.js';
-import { corrupt } from './errors.js';
+import { corrupt, HudiError } from './errors.js';
 import { completedAction, isAction, parseInstantFile } from './instant.js';
 import type { InstantAction, StoredInstant } from './instant.js';
 import { blockSchema, decodeAvroRows, readLogBlocks } from './log-format.js';
@@ -13,6 +13,8 @@ import { decodeUtf8, isRecord } from './text.js';
 const writeActions: ReadonlySet<InstantAction> = new Set([
   'commit', 'deltacommit', 'replacecommit', 'compaction', 'logcompaction', 'clustering',
 ]);
+/** @internal The metadata table begins its parts with instants before all others. */
+export const FIRST_INSTANTS = '00000000000000';
 const stateOrder = { requested: 0, inflight: 1, completed: 2 } as const;
 
 function compareText(left: string, right: string): number {
@@ -44,13 +46,20 @@ export class Timeline {
       if (!other || stateOrder[other.state] <= stateOrder[instant.state]) {latest.set(key, instant);}
     }
     this.instants = [...latest.values()].sort(compareInstants);
-    for (const { time, state, completionTime } of this.instants) {
+    for (const { time, action, state, completionTime } of this.instants) {
       this.times.add(time);
-      if (state === 'completed') {this.completionTimes.set(time, completionTime ?? time);}
+      // A savepoint shares the time of the commit that it keeps.
+      if (state === 'completed' && !(action === 'savepoint' && this.completionTimes.has(time))) {this.completionTimes.set(time, completionTime ?? time);}
     }
     // Hudi leaves saved commits on the active timeline when everything around them is archived.
     const saved = new Set(this.instants.filter(({ action }) => action === 'savepoint').map(({ time }) => time));
-    this.start = this.writes.find(({ time }) => !saved.has(time))?.time ?? '';
+    // An index that is built later begins with the first instant there is.
+    this.start = this.writes.find(({ time }) => !saved.has(time) && !time.startsWith(FIRST_INSTANTS))?.time ?? '';
+  }
+
+  /** The timeline with one more instant. */
+  with(instant: StoredInstant): Timeline {
+    return new Timeline(this.storage, this.config, [...this.instants, instant], this.loadArchive);
   }
 
   /** Commits and services that change data files, pending ones included. */
@@ -110,7 +119,13 @@ export class Timeline {
   /** The contents of an instant's file. Empty for instants that carry none. */
   async contents(instant: StoredInstant, signal?: AbortSignal): Promise<Uint8Array> {
     if (instant.archived) {return instant.archived.metadata ?? new Uint8Array();}
-    return this.storage.read(joinKey(this.config.timelineFolder, instant.fileName), undefined, signal);
+    try {return await this.storage.read(joinKey(this.config.timelineFolder, instant.fileName), undefined, signal);} catch (error) {
+      if (instant.state !== 'completed' || this.config.layout < 2 || !(error instanceof HudiError) || error.code !== 'FILE_NOT_FOUND') {throw error;}
+      // Another writer may have archived the instant since the timeline was read.
+      const moved = (await this.archived()).find(({ time, action }) => time === instant.time && action === instant.action);
+      if (!moved) {throw error;}
+      return moved.archived?.metadata ?? new Uint8Array();
+    }
   }
 }
 
@@ -128,7 +143,8 @@ export async function loadTimeline(storage: HudiStorage, config: TableConfig, si
     : loadArchivedLog(storage, config.archiveFolder, signal));
 }
 
-const historyFields: readonly HudiField[] = [
+/** @internal */
+export const historyFields: readonly HudiField[] = [
   { name: 'instantTime', type: 'string', nullable: true }, { name: 'completionTime', type: 'string', nullable: true },
   { name: 'action', type: 'string', nullable: true }, { name: 'metadata', type: 'binary', nullable: true },
   { name: 'plan', type: 'binary', nullable: true },
@@ -140,13 +156,13 @@ export interface HistoryFile {
   readonly fileLen: number;
 }
 
-/** @internal The newest manifest of the history folder. */
+/** @internal A manifest of the history folder, by default the newest. */
 export async function readHistoryManifest(
-  storage: HudiStorage, folder: string, signal?: AbortSignal,
+  storage: HudiStorage, folder: string, signal?: AbortSignal, wanted?: number,
 ): Promise<{ readonly version: number; readonly files: readonly HistoryFile[] }> {
-  const pointer = await readIfExists(storage, `${folder}/_version_`, signal);
-  let version = pointer ? Number(decodeUtf8(pointer).trim()) : -1;
-  if (!pointer || !Number.isSafeInteger(version) || version < 0) {
+  const pointer = wanted === undefined ? await readIfExists(storage, `${folder}/_version_`, signal) : undefined;
+  let version = wanted ?? (pointer ? Number(decodeUtf8(pointer).trim()) : -1);
+  if (!Number.isSafeInteger(version) || version < 0) {
     version = (await storage.list(folder, signal)).reduce((highest, { name }) => {
       const match = /^manifest_(\d+)$/u.exec(name);
       return match ? Math.max(highest, Number(match[1])) : highest;
