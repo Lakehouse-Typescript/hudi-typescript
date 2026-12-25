@@ -162,20 +162,36 @@ export class FileStorage implements HudiStorage {
   async replaceVersion(key: string, contents: Uint8Array, version: string | undefined): Promise<string | undefined> {
     // Creating a file is atomic, so one guard file per key turns read, compare and write into one step.
     const guard = `${key}.guard`;
+    const own = new TextEncoder().encode(randomUUID());
     const deadline = Date.now() + 5_000;
-    while (!await this.create(guard, new Uint8Array())) {
-      const age = Date.now() - ((await this.stat(guard))?.modifiedAt ?? Date.now());
-      if (age > 10_000) {await this.remove(guard);}
+    while (!await this.create(guard, own)) {
+      await this.#breakGuard(guard);
       if (Date.now() > deadline) {return undefined;}
       await new Promise((wake) => {setTimeout(wake, 5);});
     }
+    const holdsGuard = async (): Promise<boolean> => contentVersion(own) === (await this.readVersioned(guard))?.version;
     try {
       const current = await this.readVersioned(key);
-      if (current?.version !== version) {return undefined;}
+      if (current?.version !== version || !await holdsGuard()) {return undefined;}
       await this.replace(key, contents);
       return contentVersion(contents);
     } finally {
-      await this.remove(guard);
+      if (await holdsGuard()) {await this.remove(guard);}
+    }
+  }
+
+  /** Takes away the guard of a process that died. Renaming makes sure that it is still the same guard. */
+  async #breakGuard(guard: string): Promise<void> {
+    const path = this.#path(guard);
+    const old = await stat(path).catch(() => undefined);
+    if (!old || Date.now() - old.mtimeMs < 2_000) {return;}
+    const taken = `${path}.${randomUUID()}.tmp`;
+    try {
+      await rename(path, taken);
+      if ((await stat(taken)).ino !== old.ino) {await link(taken, path).catch(() => undefined);}
+      await unlink(taken);
+    } catch (error) {
+      if (!hasErrorCode(error, 'ENOENT')) {throw ioFailure(error, guard);}
     }
   }
 

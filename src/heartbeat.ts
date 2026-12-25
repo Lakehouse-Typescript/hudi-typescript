@@ -1,0 +1,67 @@
+import { parseInstantTime } from './instant.js';
+import type { StoredInstant } from './instant.js';
+import { isGone, processTag } from './process-tag.js';
+import type { Settings } from './settings.js';
+import { readIfExists } from './storage.js';
+import type { WritableStorage } from './storage.js';
+import { decodeUtf8, encodeUtf8 } from './text.js';
+
+const path = (instant: string): string => `.hoodie/.heartbeat/${instant}`;
+
+function timing(settings: Settings): { readonly interval: number; readonly expiry: number } {
+  const interval = settings.number('hoodie.client.heartbeat.interval_in_ms', 60_000, 1000);
+  return { interval, expiry: interval * settings.number('hoodie.client.heartbeat.tolerable.misses', 10, 1) };
+}
+
+/** @internal Tells other writers that a write is still going on. */
+export class Heartbeat {
+  private last = Date.now();
+  private pending: Promise<void> = Promise.resolve();
+  private readonly timer: NodeJS.Timeout;
+
+  private constructor(private readonly storage: WritableStorage, private readonly instant: string, private readonly expiry: number, interval: number) {
+    this.timer = setInterval(() => {this.pending = this.beat();}, Math.min(interval, expiry / 2));
+    this.timer.unref();
+  }
+
+  static async start(storage: WritableStorage, instant: string, settings: Settings): Promise<Heartbeat> {
+    const { interval, expiry } = timing(settings);
+    await storage.replace(path(instant), encodeUtf8(processTag()));
+    return new Heartbeat(storage, instant, expiry, interval);
+  }
+
+  private async beat(): Promise<void> {
+    const now = Date.now();
+    try {
+      await this.storage.replace(path(this.instant), encodeUtf8(processTag()));
+      this.last = now;
+    } catch {/* The next beat tries again. */}
+  }
+
+  /** Whether other writers may have taken this write for a failed one. */
+  get isExpired(): boolean {return Date.now() - this.last > this.expiry;}
+
+  async stop(): Promise<void> {
+    clearInterval(this.timer);
+    await this.pending;
+    await this.storage.remove(path(this.instant)).catch(() => undefined);
+  }
+}
+
+/** @internal Whether the writer of a pending instant is gone. One without a heartbeat gets as much time as a silent one. */
+export async function isAbandoned(storage: WritableStorage, { time }: Pick<StoredInstant, 'time'>, settings: Settings): Promise<boolean> {
+  const { expiry } = timing(settings);
+  const beat = await storage.stat(path(time));
+  if (!beat) {
+    const started = parseInstantTime(time, settings.config.zone);
+    return !started || Date.now() - started.getTime() > expiry;
+  }
+  if (beat.modifiedAt !== undefined && Date.now() - beat.modifiedAt > expiry) {return true;}
+  const contents = beat.size > 0 ? await readIfExists(storage, path(time)) : undefined;
+  return contents !== undefined && isGone(decodeUtf8(contents));
+}
+
+/** @internal */
+export async function removeHeartbeat(storage: WritableStorage, instant: string): Promise<void> {
+  await storage.remove(path(instant)).catch(() => undefined);
+}
