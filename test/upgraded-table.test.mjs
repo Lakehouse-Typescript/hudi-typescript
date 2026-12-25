@@ -59,3 +59,35 @@ test('tables before version 6 are read from their files alone', async () => {
   assert.equal(table.tableVersion, 5);
   assert.deepEqual(await table.read({ where: 'fare > 1' }), [{ id: '1', city: 'x', fare: 1.5, ts: 1n }]);
 });
+
+test('folders of a custom key generator whose column types the table leaves out', async () => {
+  const storage = new MemoryStorage();
+  const made = await createTable(storage, s.struct({ id: s.string(), city: s.string(), at: s.string() }), {
+    name: 'trips', recordKey: 'id', partitionBy: ['city:SIMPLE', 'at:TIMESTAMP'],
+    'hoodie.keygen.timebased.timestamp.type': 'DATE_STRING', 'hoodie.keygen.timebased.timezone': 'UTC',
+    'hoodie.keygen.timebased.input.dateformat': "yyyy-MM-dd'T'HH:mm:ss", 'hoodie.keygen.timebased.output.dateformat': 'yyyy-MM-dd',
+  });
+  const [first, second, third] = [['1', '2025-03-01T08:00:00'], ['2', '2025-03-02T09:15:00'], ['3', '2025-03-03T10:30:00']].map(([id, at]) => ({ id, city: 'x', at }));
+  const typed = await made.append([first, second]);
+  assert.deepEqual(await typed.read({ where: { column: 'at', op: 'eq', value: second.at } }), [second]);
+
+  // Version 6 stores the names alone.
+  const properties = decodeUtf8(await storage.read('.hoodie/hoodie.properties')).replace(/(?<=^hoodie\.table\.partition\.fields=).*$/mu, 'city,at');
+  await storage.replace('.hoodie/hoodie.properties', encodeUtf8(properties));
+  const table = await openTable(storage);
+  assert.deepEqual(table.partitionBy, ['city', 'at']);
+  assert.deepEqual(await table.read({ where: { column: 'at', op: 'eq', value: second.at } }), [second]);
+  assert.deepEqual(await table.read({ where: `at <= '${first.at}'` }), [first]);
+  assert.deepEqual(await table.get('2'), second);
+
+  await assert.rejects(table.get({ id: '2', city: 'x', at: second.at }), { code: 'INVALID_ARGUMENT', message: /partitionpath\.field, for example to city:SIMPLE,at:SIMPLE, with TIMESTAMP/u });
+  await assert.rejects(table.upsert([third]), { code: 'INVALID_ARGUMENT' });
+  assert.equal((await (await openTable(storage)).read()).length, 2);
+  const told = await openTable(storage, { 'hoodie.datasource.write.partitionpath.field': 'city:simple,at:timestamp' });
+  assert.deepEqual(await told.get({ id: '2', city: 'x', at: second.at }), second);
+  await told.upsert([third, { ...second, at: '2025-03-02T23:00:00' }]);
+  assert.deepEqual([...new Set(storage.keys().filter((key) => key.endsWith('.parquet')).map((key) => key.slice(0, key.lastIndexOf('/'))))].sort(),
+    ['x/2025-03-01', 'x/2025-03-02', 'x/2025-03-03']);
+  assert.deepEqual((await (await openTable(storage)).read({ columns: ['id', 'at'] })).sort((left, right) => left.id < right.id ? -1 : 1),
+    [{ id: '1', at: first.at }, { id: '2', at: '2025-03-02T23:00:00' }, { id: '3', at: third.at }]);
+});

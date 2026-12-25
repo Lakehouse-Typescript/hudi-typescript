@@ -43,13 +43,10 @@ export function readKeys(config: TableConfig, settings: Settings, schema: HudiSt
     const values = read(Object.fromEntries(names.map((name) => [name, key[name]])));
     for (const [index, slot] of slots.entries()) {(columns[slot] as unknown[])[row] = values[index];}
   }
-  const generator = keyGenerator(config, schema.fields, settings.get);
-  const { key } = generator;
+  const key = recordKeys(config, schema.fields, settings.get);
   if (!key) {throw new HudiError('INVALID_OPERATION', 'Keys need a table with a recordKey');}
-  return {
-    keys: list.map((_, row) => key(columns, row)),
-    partitions: hasPartitions || partitionNames.length === 0 ? list.map((_, row) => generator.partition(columns, row)) : undefined,
-  };
+  const generator = hasPartitions || partitionNames.length === 0 ? keyGenerator(config, schema.fields, settings.get) : undefined;
+  return { keys: list.map((_, row) => key(columns, row)), partitions: generator && list.map((_, row) => generator.partition(columns, row)) };
 }
 
 /** Types of key columns whose equal values have one text in keys, whatever the writer's settings were. */

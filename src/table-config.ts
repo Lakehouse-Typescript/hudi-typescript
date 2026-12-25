@@ -51,6 +51,20 @@ function list(value: string | undefined): string[] {
   return (value ?? '').split(',').map((item) => item.trim()).filter((item) => item !== '');
 }
 
+/** A partition column, with the generator type that a custom key generator gives it. */
+export interface PartitionColumn {
+  readonly name: string;
+  readonly type?: string;
+}
+
+/** @internal Reads a list like `region:SIMPLE,time:TIMESTAMP`. */
+export function parsePartitionColumns(text: string | undefined): PartitionColumn[] {
+  return list(text).map((item) => {
+    const [name = '', type] = item.split(':');
+    return type === undefined ? { name } : { name, type: type.toUpperCase() };
+  });
+}
+
 export type KeyGeneratorKind = 'simple' | 'complex' | 'non-partitioned' | 'timestamp' | 'custom' | 'user-provided';
 
 const generatorKinds: Readonly<Record<string, KeyGeneratorKind>> = {
@@ -115,12 +129,7 @@ export class TableConfig {
   }
 
   /** Partition columns with the generator type a custom key generator gives them. */
-  get partitionSpec(): { readonly name: string; readonly type?: string }[] {
-    return list(this.properties.get('hoodie.table.partition.fields')).map((item) => {
-      const [name = '', type] = item.split(':');
-      return type === undefined ? { name } : { name, type: type.toUpperCase() };
-    });
-  }
+  get partitionSpec(): PartitionColumn[] {return parsePartitionColumns(this.properties.get('hoodie.table.partition.fields'));}
 
   get partitionFields(): string[] {return this.partitionSpec.map(({ name }) => name);}
 

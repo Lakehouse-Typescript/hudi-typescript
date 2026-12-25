@@ -4,7 +4,8 @@ import type { ColumnPath } from './ordering.js';
 import { escapePartition, NULL_PARTITION } from './partition-path.js';
 import type { HudiField, HudiType } from './schema.js';
 import { kindOf } from './schema.js';
-import type { KeyGeneratorKind, TableConfig } from './table-config.js';
+import { parsePartitionColumns } from './table-config.js';
+import type { KeyGeneratorKind, PartitionColumn, TableConfig } from './table-config.js';
 import { toHex } from './text.js';
 import { dateFormatter, dateParser } from './time-format.js';
 import type { Zone } from './time-format.js';
@@ -15,7 +16,7 @@ type Columns = readonly ArrayLike<unknown>[];
 export type Setting = (key: string) => string | undefined;
 
 /** @internal The generator that Hudi picks for key and partition columns when none is set. */
-export function inferKeyGenerator(keys: number, partition: readonly { readonly type?: string }[]): KeyGeneratorKind {
+export function inferKeyGenerator(keys: number, partition: readonly PartitionColumn[]): KeyGeneratorKind {
   const [first] = partition;
   if (!first) {return 'non-partitioned';}
   if (first.type !== undefined) {return 'custom';}
@@ -179,6 +180,7 @@ function compileKey(columns: readonly HudiField[], names: readonly string[], nam
   };
 }
 
+const PARTITION_COLUMNS = 'hoodie.datasource.write.partitionpath.field';
 const LOGICAL_TIMES = 'hoodie.datasource.write.keygenerator.consistent.logical.timestamp.enabled';
 
 /** @internal Makes record keys. Undefined for tables without them. `columns` need only be those of the key. */
@@ -202,13 +204,16 @@ export function keyGenerator(config: TableConfig, columns: readonly HudiField[],
   const readable = flag(LOGICAL_TIMES);
   const slashes = partitionSpec.length === 1 && flag('hoodie.datasource.write.slash.separated.date.partitioning');
   const { hiveStyle, urlEncoded } = config;
-  const parts = partitionSpec.map(({ name, type }) => {
+  const given = parsePartitionColumns(setting(PARTITION_COLUMNS));
+  const parts = partitionSpec.map(({ name, type = given.find((column) => column.name === name)?.type }) => {
     const path = pathOf(columns, name, 'Partition');
+    const isUnknown = kind === 'custom' && type === undefined;
     const isTime = type === 'TIMESTAMP' || type === undefined && kind === 'timestamp';
     const print = isTime ? timePartition(setting, path.type, name) : keyText(path.type, name, readable);
     return {
       read: reader(path),
       text(value: unknown): string {
+        if (isUnknown) {throw invalid(`The table does not say how it names the folders of ${name}. Set ${PARTITION_COLUMNS}, for example to ${partitionSpec.map((column) => `${column.name}:SIMPLE`).join()}, with TIMESTAMP for times`);}
         let text = isTime ? print(value) : value === null || value === undefined ? '' : print(value);
         if (text === '') {text = NULL_PARTITION;}
         else if (urlEncoded) {text = escapePartition(text);}

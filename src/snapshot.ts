@@ -357,7 +357,9 @@ export function partitionRanges({ keyGenerator, partitionSpec, hiveStyle, urlEnc
     const index = names.indexOf(column);
     const text = texts?.[index];
     // Hudi called the folder of null `default` before 0.12.
-    if (text === undefined || text === 'default' || partitionSpec[index]?.type === 'TIMESTAMP') {return undefined;}
+    if (text === undefined || text === 'default') {return undefined;}
+    // Version 6 tables do not say which columns of a custom key generator are times, whose folders have another text.
+    if (keyGenerator === 'custom' && partitionSpec[index]?.type !== 'SIMPLE') {return undefined;}
     // Null and an empty text share a folder.
     if (text === null || text === NULL_PARTITION) {
       return kindOf(type) === 'string' ? { min: '', max: '', nulls: true, values: true } : { nulls: true, values: false };
