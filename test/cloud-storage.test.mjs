@@ -228,6 +228,18 @@ describe('temporary failures', { concurrency: true }, () => {
         assert.equal(await storage.stat('file'), undefined);
       }, { maxAttempts: 2 }));
 
+      test('sends a request again that gets no answer', withFake(async (storage, fake) => {
+        const silent = { silent: true };
+        fake.fail('write', silent, silent);
+        assert.equal(await storage.create('own', bytes('1')), true);
+        fake.fail('read', silent);
+        assert.equal(text(await storage.read('own')), '1');
+        fake.fail('head', silent);
+        assert.equal((await storage.stat('own')).size, 1);
+        fake.fail('list', silent);
+        assert.ok((await storage.list('')).some(({ name }) => name === 'own'));
+      }, { requestTimeout: 300 }));
+
       test('stops when the caller aborts', withFake(async (storage, fake) => {
         const reason = new Error('No longer needed');
         await assert.rejects(storage.read('warm up', undefined, AbortSignal.abort(reason)), (error) => error === reason);

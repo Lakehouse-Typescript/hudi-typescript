@@ -474,6 +474,11 @@ Credentials come from the environment, as each SDK finds them. Pass `client` to
 use a client of your own; create a Google Cloud client with
 `retryOptions: { autoRetry: false }`, since the storage repeats requests itself.
 
+A request that meets a busy service, a lost connection, or silence is sent
+again, up to `maxAttempts` times (6). `requestTimeout` sets the milliseconds
+after which a silent request counts as lost: a minute by default, and a second
+more for each 100 kB.
+
 `HttpStorage` reads tables behind a web server, with a `list` callback that
 says which files a folder has. `MemoryStorage` holds a table in memory, for
 tests. Any object with the methods of the `HudiStorage` interface is a storage.

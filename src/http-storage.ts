@@ -1,8 +1,8 @@
 import { HudiError, invalid } from './errors.js';
 import {
-  attemptLimit, checkRange, cutRange, isMissing, isPastEnd, rangeHeader, retry, serviceError, storageFailure, timeOf,
+  checkRange, cutRange, expectedBytes, isMissing, isPastEnd, rangeHeader, requestLimits, retry, serviceError, storageFailure, timeOf,
 } from './cloud-storage-utils.js';
-import type { RetryOptions } from './cloud-storage-utils.js';
+import type { RequestLimits, RetryOptions } from './cloud-storage-utils.js';
 import { checkKey, notFound } from './storage.js';
 import type { ByteRange, HudiStorage, StorageEntry, StorageStat } from './storage.js';
 
@@ -50,7 +50,7 @@ export class HttpStorage implements HudiStorage {
   readonly #list: HttpStorageLister | undefined;
   readonly #headers: HttpConnectionOptions['headers'];
   readonly #fetch: typeof fetch;
-  readonly #attempts: number;
+  readonly #limits: RequestLimits;
 
   constructor(baseUrl: string | URL, options?: HttpConnectionOptions);
   constructor(options: HttpStorageOptions);
@@ -71,7 +71,7 @@ export class HttpStorage implements HudiStorage {
     this.#list = options.list;
     this.#headers = options.headers;
     this.#fetch = options.fetch ?? globalThis.fetch;
-    this.#attempts = attemptLimit(options.maxAttempts);
+    this.#limits = requestLimits(options);
   }
 
   async list(directory: string, signal?: AbortSignal): Promise<readonly StorageEntry[]> {
@@ -95,12 +95,12 @@ export class HttpStorage implements HudiStorage {
     const url = this.#url(key);
     checkRange(range);
     try {
-      return await retry(async () => {
+      return await retry(async (own) => {
         const headers = range ? { Range: rangeHeader(range) ?? '' } : {};
-        const response = await this.#request(url, 'GET', headers, signal);
+        const response = await this.#request(url, 'GET', headers, own);
         const body = new Uint8Array(await networkRequest(response.arrayBuffer()));
         return cutRange(body, range, response.status === 206, response.headers.get('Content-Range'));
-      }, this.#attempts, signal);
+      }, this.#limits, signal, expectedBytes(range));
     } catch (error) {
       if (!signal?.aborted) {
         if (range && isPastEnd(error)) {return new Uint8Array();}
@@ -114,9 +114,9 @@ export class HttpStorage implements HudiStorage {
     if (key === '') {return undefined;}
     const url = this.#url(key);
     try {
-      return await retry(async () => (
-        await this.#statHead(url, signal) ?? this.#statRange(url, signal)
-      ), this.#attempts, signal);
+      return await retry(async (own) => (
+        await this.#statHead(url, own) ?? this.#statRange(url, own)
+      ), this.#limits, signal);
     } catch (error) {
       if (!signal?.aborted && isMissing(error)) {return undefined;}
       throw storageFailure(error, key, signal);

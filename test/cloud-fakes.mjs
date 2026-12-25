@@ -5,6 +5,7 @@ import { CRC32C } from '@google-cloud/storage';
 /**
  * Starts a local server that keeps its objects in memory. `faults` holds what goes wrong next, by kind of request:
  * `{ status }` refuses a request, `{ lost: true }` carries it out and drops the connection instead of answering,
+ * `{ silent: true }` carries it out and leaves the connection open without an answer,
  * `{ lostStatus }` carries it out and answers with an error, and `{ cut: true }` stops in the middle of the body.
  */
 async function startServer(kindOf, handle, errorBody = () => '') {
@@ -24,6 +25,7 @@ async function startServer(kindOf, handle, errorBody = () => '') {
       }
       const answer = await handle({ request, url, kind, state, body: Buffer.concat(chunks) });
       if (fault?.lost) {response.destroy(); return;}
+      if (fault?.silent) {return;}
       if (fault?.lostStatus) {
         response.writeHead(fault.lostStatus, { 'content-type': 'application/xml' });
         response.end(errorBody(fault.lostStatus, 'InternalError'));

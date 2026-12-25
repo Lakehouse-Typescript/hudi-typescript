@@ -9,6 +9,17 @@ export interface RetryOptions {
    * The pause between two attempts grows from 0.1 to 5 seconds. Defaults to 6.
    */
   readonly maxAttempts?: number;
+  /**
+   * Milliseconds after which a request without an answer counts as lost and is sent again. Defaults to a minute, and a second more for
+   * each 100 kB that it carries.
+   */
+  readonly requestTimeout?: number;
+}
+
+/** @internal Limits for each request, from the options. */
+export interface RequestLimits {
+  readonly attempts: number;
+  readonly timeout: number | undefined;
 }
 
 /** @internal An object in a listing. */
@@ -88,6 +99,7 @@ export const CONTENT_TYPE = 'application/octet-stream';
 const DEFAULT_ATTEMPTS = 6;
 const FIRST_DELAY = 100;
 const LONGEST_DELAY = 5_000;
+const LARGEST_BODY = 1_000_000_000;
 
 /** The part that all object stores share: keys, folders, retries and conditional writes. */
 export abstract class CloudStorage implements HudiStorage {
@@ -95,14 +107,14 @@ export abstract class CloudStorage implements HudiStorage {
   readonly location: string;
   readonly #base: string;
   readonly #driver: ObjectDriver;
-  readonly #attempts: number;
+  readonly #limits: RequestLimits;
 
   /** @internal */
-  protected constructor({ location, prefix, driver, maxAttempts }: CloudStorageSetup) {
+  protected constructor({ location, prefix, driver, ...options }: CloudStorageSetup) {
     this.location = location;
     this.#base = prefix && `${prefix}/`;
     this.#driver = driver;
-    this.#attempts = attemptLimit(maxAttempts);
+    this.#limits = requestLimits(options);
   }
 
   async list(directory: string, signal?: AbortSignal): Promise<readonly StorageEntry[]> {
@@ -142,7 +154,7 @@ export abstract class CloudStorage implements HudiStorage {
 
   async replace(key: string, contents: Uint8Array, signal?: AbortSignal): Promise<void> {
     const name = this.#key(key);
-    await this.#send(key, () => this.#driver.write(name, contents, undefined, signal), signal);
+    await this.#send(key, (own) => this.#driver.write(name, contents, undefined, own), signal, contents.length);
   }
 
   async remove(key: string, signal?: AbortSignal): Promise<void> {
@@ -195,9 +207,9 @@ export abstract class CloudStorage implements HudiStorage {
     return folder === '' ? this.#base : `${this.#base}${folder}/`;
   }
 
-  async #send<T>(key: string, request: () => Promise<T>, signal: AbortSignal | undefined): Promise<T> {
+  async #send<T>(key: string, request: (signal: AbortSignal) => Promise<T>, signal: AbortSignal | undefined, bytes = 0): Promise<T> {
     try {
-      return await retry(request, this.#attempts, signal);
+      return await retry(request, this.#limits, signal, bytes);
     } catch (error) {
       throw storageFailure(error, key, signal);
     }
@@ -209,7 +221,7 @@ export abstract class CloudStorage implements HudiStorage {
     let token: string | undefined;
     do {
       const previous = token;
-      const page = await this.#send(directory, () => this.#driver.list(prefix, delimiter, previous, signal), signal);
+      const page = await this.#send(directory, (own) => this.#driver.list(prefix, delimiter, previous, own), signal);
       yield {
         ...page,
         objects: page.objects.filter(({ key }) => key.startsWith(prefix)),
@@ -227,7 +239,7 @@ export abstract class CloudStorage implements HudiStorage {
     const name = this.#key(key);
     checkRange(range);
     try {
-      return await retry(() => this.#driver.read(name, range, signal), this.#attempts, signal);
+      return await retry((own) => this.#driver.read(name, range, own), this.#limits, signal, expectedBytes(range));
     } catch (error) {
       if (!signal?.aborted) {
         if (range && isPastEnd(error)) {return { contents: new Uint8Array(), version: undefined };}
@@ -239,7 +251,7 @@ export abstract class CloudStorage implements HudiStorage {
 
   async #head(key: string, name: string, signal: AbortSignal | undefined): Promise<ObjectHead | undefined> {
     try {
-      return await retry(() => this.#driver.head(name, signal), this.#attempts, signal);
+      return await retry((own) => this.#driver.head(name, own), this.#limits, signal);
     } catch (error) {
       if (!signal?.aborted && isMissing(error)) {return undefined;}
       throw storageFailure(error, key, signal);
@@ -250,7 +262,7 @@ export abstract class CloudStorage implements HudiStorage {
     const { removeSize, removeParallel } = this.#driver;
     const removeBatch = async (batch: readonly string[]): Promise<void> => {
       try {
-        await retry(() => this.#driver.remove(batch, signal), this.#attempts, signal);
+        await retry((own) => this.#driver.remove(batch, own), this.#limits, signal);
       } catch (error) {
         if (signal?.aborted || !isMissing(error)) {throw storageFailure(error, key, signal);}
       }
@@ -272,8 +284,8 @@ export abstract class CloudStorage implements HudiStorage {
     const writeId = globalThis.crypto.randomUUID();
     const condition: WriteCondition = { version, writeId };
     try {
-      const request = (): Promise<string | undefined> => this.#driver.write(name, contents, condition, signal);
-      return { version: await retry(request, this.#attempts, signal) };
+      const request = (own: AbortSignal): Promise<string | undefined> => this.#driver.write(name, contents, condition, own);
+      return { version: await retry(request, this.#limits, signal, contents.length) };
     } catch (error) {
       const refused = isRefused(error) || (version !== undefined && isMissing(error));
       if (signal?.aborted || !(refused || isTransient(error))) {throw storageFailure(error, key, signal);}
@@ -286,13 +298,32 @@ export abstract class CloudStorage implements HudiStorage {
   }
 }
 
-/** @internal Sends a request until it succeeds, fails for good or has used up its attempts. */
-export async function retry<T>(request: () => Promise<T>, attempts: number, signal?: AbortSignal): Promise<T> {
+/** @internal About how many bytes a read brings, for its time limit. A read up to the end of a file may bring a big one. */
+export function expectedBytes(range: ByteRange | undefined): number {
+  return Math.min(range ? range.end - range.start : Infinity, LARGEST_BODY);
+}
+
+/** Some clients and networks never tell that a connection is gone. */
+async function inTime<T>(request: (signal: AbortSignal) => Promise<T>, milliseconds: number, signal: AbortSignal | undefined): Promise<T> {
+  const own = new AbortController();
+  const stop = (): void => {own.abort(signal?.reason);};
+  signal?.addEventListener('abort', stop, { once: true });
+  const timer = setTimeout(() => {own.abort(serviceError(`No answer within ${milliseconds} ms`, 408));}, milliseconds);
+  try {return await abortable(request(own.signal), own.signal);} finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', stop);
+  }
+}
+
+/** @internal Sends a request until it succeeds, fails for good or has used up its attempts. `bytes` is about what it carries. */
+export async function retry<T>(
+  request: (signal: AbortSignal) => Promise<T>, { attempts, timeout }: RequestLimits, signal?: AbortSignal, bytes = 0,
+): Promise<T> {
   let sent = 0;
   for (let delay = FIRST_DELAY; ; delay = Math.min(delay * 2, LONGEST_DELAY)) {
     signal?.throwIfAborted();
     try {
-      return await abortable(request(), signal);
+      return await inTime(request, timeout ?? 60_000 + bytes / 100, signal);
     } catch (error) {
       sent += attemptsOf(error);
       if (signal?.aborted || sent >= attempts || !isTransient(error)) {throw error;}
@@ -302,9 +333,10 @@ export async function retry<T>(request: () => Promise<T>, attempts: number, sign
 }
 
 /** @internal */
-export function attemptLimit(maxAttempts = DEFAULT_ATTEMPTS): number {
+export function requestLimits({ maxAttempts = DEFAULT_ATTEMPTS, requestTimeout }: RetryOptions): RequestLimits {
   if (!Number.isSafeInteger(maxAttempts) || maxAttempts < 1) {throw invalid('maxAttempts must be a positive integer');}
-  return maxAttempts;
+  if (requestTimeout !== undefined && !(requestTimeout > 0 && requestTimeout < 2 ** 31)) {throw invalid('requestTimeout must be a number of milliseconds');}
+  return { attempts: maxAttempts, timeout: requestTimeout };
 }
 
 function abortable<T>(work: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
