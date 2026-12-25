@@ -93,7 +93,7 @@ export async function indexChanges(update: IndexUpdate): Promise<IndexChanges[]>
     const source: PartitionSource = {
       fields: update.fields, version: statsVersion(config, update.definitions), summaryOf: (file, field) => summaryOf(file, field, update.sourceOf(field)), keyOf: partitionStatsKey,
       storedStats: (files, columns) => now.statistics(metadata, files, columns),
-      former: hasChangedTypes(now, update.fields) ? (partitions, columns) => metadata.partitionStats(partitions, columns) : undefined,
+      former: hasChangedTypes(now, update.fields) ? (partitions, columns) => metadata.partitionStatsLayers(partitions, columns) : undefined,
     };
     changes.push({ partition: MetadataPartition.partitionStats, records: await partitionRecords(update, source) });
   }
@@ -181,8 +181,8 @@ export interface PartitionSource {
   readonly summaryOf: (file: WrittenFile, field: HudiField) => ColumnSummary | undefined;
   /** What older files have. */
   readonly storedStats: (files: readonly (BaseFile | LogFile)[], columns: readonly string[]) => ReturnType<MetadataTable['columnStats']>;
-  /** What the table says about partitions before the commit, where a column may have had another type. */
-  readonly former?: ((partitions: readonly string[], columns: readonly string[]) => ReturnType<MetadataTable['partitionStats']>) | undefined;
+  /** Every record about partitions from before the commit, by key, where a column may have had another type. */
+  readonly former?: ((partitions: readonly string[], columns: readonly string[]) => ReturnType<MetadataTable['partitionStatsLayers']>) | undefined;
   readonly keyOf: (partition: string, column: string) => string;
 }
 
@@ -205,10 +205,12 @@ export async function partitionRecords(
   // Readers put records of a partition together, which takes bounds of one type.
   const replaced = new Set<string>();
   const stored = await former?.([...files.keys()], fields.map(({ name }) => name));
-  for (const [partition, columns] of stored ?? []) {
-    for (const field of fields) {
-      const own = columns.get(field.name);
-      if (own && !isComparable(field, own, version)) {shrunk.add(partition); replaced.add(keyOf(partition, field.name));}
+  if (stored) {
+    for (const partition of files.keys()) {
+      for (const field of fields) {
+        const key = keyOf(partition, field.name);
+        if (stored.get(key)?.some((one) => !isComparable(field, one, version))) {shrunk.add(partition); replaced.add(key);}
+      }
     }
   }
   // Spark leaves the columns of source files out of the statistics, so older bounds cannot be trusted next to a skeleton file.

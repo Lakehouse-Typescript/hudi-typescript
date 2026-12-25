@@ -163,6 +163,41 @@ describe('changes of columns', () => {
     assert.deepEqual(await ids(await openTable(storage), "n = '50'"), ['2']);
   });
 
+  for (const type of ['copy-on-write', 'merge-on-read']) {
+    test(`leave statistics that Hudi can put together in its own order in a ${type} table`, async () => {
+      const { table } = await filled({ type, 'hoodie.metadata.compact.max.delta.commits': 3, 'hoodie.parquet.small.file.limit': 0 });
+      const put = (older, newer) => {
+        if (newer.deleted || older.deleted || newer.tight) {return newer;}
+        const kinds = [older, newer].flatMap(({ min, max }) => min ?? max ?? []).map((bound) => bound.type);
+        assert.equal(new Set(kinds).size < 2, true, `bounds of ${kinds.join(' and ')}`);
+        // The result is as tight as the newer record, so an older type can come back.
+        return { ...newer, min: newer.min ?? older.min, max: newer.max ?? older.max };
+      };
+      let merged = 0;
+      const check = async (one) => {
+        const metadata = await MetadataTable.open(one._state.snapshot.timeline);
+        for (const records of (await metadata.partitionStatsLayers(['x', 'y'], ['n'])).values()) {
+          if (records.length < 2) {continue;}
+          const [base, ...logs] = records;
+          put(base, logs.reduce(put));
+          merged++;
+        }
+      };
+      let next = table;
+      for (const [to, value] of [[s.long(), (n) => BigInt(n)], [s.double(), (n) => n + 0.5], [s.string(), (n) => `${n}`]]) {
+        next = await next.changeColumn('n', { type: to });
+        await check(next);
+        for (let n = 0; n < 5; n++) {
+          next = n % 3 === 0 ? await next.upsert([{ ...rows[n % 2], n: value(n) }]) : await next.append([{ ...rows[0], id: `new ${n}`, n: value(n) }]);
+          await check(next);
+        }
+      }
+      assert.ok(merged > 10);
+      const all = await next.read();
+      for (const n of ['4', '4.5', '900']) {assert.deepEqual(await ids(next, `n = '${n}'`), all.filter((row) => row.n === n).map(({ id }) => id).sort());}
+    });
+  }
+
   test('leave a table alone when nothing changes', async () => {
     const { table } = await filled();
     const next = await table.changeColumn('note', { nullable: true, type: s.string() });

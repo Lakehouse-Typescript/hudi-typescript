@@ -96,6 +96,18 @@ function combineFiles(older: ReadonlyMap<string, FileInfo>, newer: ReadonlyMap<s
   return files;
 }
 
+/** Which file group has which of the keys. */
+function byGroup(groups: readonly FileSlice[], keys: Iterable<string>, shardKey: (key: string) => string = (key) => key): (readonly [FileSlice | undefined, Wanted])[] {
+  if (groups.length === 0) {return [];}
+  const shards = new Map<number, string[]>();
+  for (const key of keys) {
+    const shard = shardOf(shardKey(key), groups.length);
+    const list = shards.get(shard);
+    if (list) {list.push(key);} else {shards.set(shard, [key]);}
+  }
+  return Array.from(shards, ([shard, list]) => [groups[shard], { keys: sorted(list) }]);
+}
+
 /** A row without what it says about things that are gone, which only matters as long as older rows are there. */
 function withoutDeleted(row: MetadataRecord): MetadataRecord | undefined {
   if (row.files) {return { ...row, files: new Map([...row.files].filter(([, { deleted }]) => !deleted)) };}
@@ -307,15 +319,26 @@ export class MetadataTable {
   async lookup(
     partition: string, keys: Iterable<string>, shardKey: (key: string) => string = (key) => key, among?: readonly FileSlice[],
   ): Promise<Map<string, MetadataRecord>> {
-    const groups = among ?? await this.groups(partition);
-    if (groups.length === 0) {return new Map();}
-    const byGroup = new Map<number, string[]>();
-    for (const key of keys) {
-      const shard = shardOf(shardKey(key), groups.length);
-      const list = byGroup.get(shard);
-      if (list) {list.push(key);} else {byGroup.set(shard, [key]);}
-    }
-    return this.collect([...byGroup].map(([shard, list]) => [groups[shard], { keys: sorted(list) }]));
+    return this.collect(byGroup(among ?? await this.groups(partition), keys, shardKey));
+  }
+
+  /** What the base file and each log file say about some keys, oldest first. */
+  private async layers(partition: string, keys: Iterable<string>): Promise<Map<string, MetadataRecord[]>> {
+    const found = new Map<string, MetadataRecord[]>();
+    await mapParallel(byGroup(await this.groups(partition), keys), 16, async ([slice, wanted]) => {
+      if (!slice) {return;}
+      const [base, logs] = await Promise.all([this.base(slice), this.logRows(slice)]);
+      const schema = base?.fileInfo.get(HFILE_SCHEMA_KEY);
+      const files = [{ file: base, decode: metadataDecoder(schema ? decodeUtf8(schema) : metadataSchemaText) }, ...logs];
+      for (const { file, decode } of files) {
+        if (!file || !decode) {continue;}
+        for (const [key, row] of await readRows(file, decode, wanted)) {
+          const known = found.get(key);
+          if (known) {known.push(row);} else {found.set(key, [row]);}
+        }
+      }
+    });
+    return found;
   }
 
   /** Every row of a partition. */
@@ -385,6 +408,16 @@ export class MetadataTable {
       if (known) {known.set(column, stats);} else {found.set(partition, new Map([[column, stats]]));}
     }
     return found;
+  }
+
+  /**
+   * Every record there is of partitions' statistics, by key. Hudi puts those of log files together before it takes the base file,
+   * so one that was replaced long ago can still meet the newest one.
+   */
+  async partitionStatsLayers(partitions: readonly string[], columns: readonly string[]): Promise<ReadonlyMap<string, readonly ColumnStats[]>> {
+    const keys = partitions.flatMap((partition) => columns.map((column) => partitionStatsKey(partition, column)));
+    const layers = await this.layers(MetadataPartition.partitionStats, keys);
+    return new Map(Array.from(layers, ([key, rows]) => [key, rows.flatMap(({ stats }) => stats && !stats.deleted ? [stats] : [])]));
   }
 
   /** Bloom filters of base files, by file path. */
