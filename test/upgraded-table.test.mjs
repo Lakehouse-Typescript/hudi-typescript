@@ -30,3 +30,32 @@ test('statistics keep the form they had before Hudi upgraded the table', async (
   assert.equal(partition.get('fare').valueType, undefined);
   assert.deepEqual((await table.read({ columns: ['id'], where: 'fare > 2' })), [{ id: '2' }]);
 });
+
+test('tables before version 6 are read from their files alone', async () => {
+  const source = new MemoryStorage();
+  const made = await createTable(source, schema, { name: 'trips', recordKey: 'id', options: { 'hoodie.metadata.enable': 'false' } });
+  await made.append([{ id: '1', city: 'x', fare: 1.5, ts: 1n }]);
+  const { name: file, size } = (await source.list('')).find(({ name }) => name.endsWith('.parquet'));
+  const [fileId, writeToken, last] = file.split('_');
+  const time = last.replace('.parquet', '');
+
+  const old = new MemoryStorage();
+  await old.create(file, await source.read(file));
+  await old.create('.hoodie/hoodie.properties', encodeUtf8([
+    'hoodie.table.name=trips', 'hoodie.table.type=COPY_ON_WRITE', 'hoodie.table.version=5', 'hoodie.timeline.layout.version=1',
+    'hoodie.table.recordkey.fields=id', 'hoodie.table.metadata.partitions=files',
+  ].join('\n')));
+  await old.create(`.hoodie/${time}.commit.requested`, new Uint8Array());
+  await old.create(`.hoodie/${time}.inflight`, new Uint8Array());
+  await old.create(`.hoodie/${time}.commit`, encodeUtf8(JSON.stringify({
+    partitionToWriteStats: { '': [{ fileId, path: file, prevCommit: 'null', numWrites: 1, numInserts: 1, partitionPath: '', fileSizeInBytes: size, writeToken }] },
+    compacted: false, extraMetadata: {}, operationType: 'INSERT',
+  })));
+  // The metadata table is there, with contents that nothing here can read.
+  await old.create('.hoodie/metadata/.hoodie/hoodie.properties', encodeUtf8('hoodie.table.name=trips_metadata\nhoodie.table.type=MERGE_ON_READ\nhoodie.table.version=5\n'));
+  await old.create('.hoodie/metadata/files/.files-0000_00000000000000.log.1_0-0-0', encodeUtf8('unknown'));
+
+  const table = await openTable(old);
+  assert.equal(table.tableVersion, 5);
+  assert.deepEqual(await table.read({ where: 'fare > 1' }), [{ id: '1', city: 'x', fare: 1.5, ts: 1n }]);
+});

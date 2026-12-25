@@ -18,7 +18,11 @@ export async function tableSchema(timeline: Timeline, until: string | undefined,
     const text = (await commitMetadata(timeline, commit, signal)).extra.get(SCHEMA_KEY);
     if (text) {schema = withoutMetaFields(cachedSchema(text)); break;}
   }
-  schema ??= config.createSchema ?? await schemaFromFiles(timeline, until, signal);
+  schema ??= config.createSchema;
+  if (!schema) {
+    const stored = await schemaFromFiles(timeline, until, signal);
+    schema = stored && withoutMetaFields(stored);
+  }
   if (!schema || !config.dropsPartitionColumns) {return schema;}
   const missing = config.partitionFields.filter((name) => !fieldOf(schema as HudiStruct, name));
   return missing.length === 0 ? schema

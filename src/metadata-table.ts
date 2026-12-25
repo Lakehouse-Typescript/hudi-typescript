@@ -181,7 +181,8 @@ export class MetadataTable {
   /** Undefined for a table without one. Writers also need the partitions that someone is `building`. */
   static async open(data: Timeline, signal?: AbortSignal, building = false): Promise<MetadataTable | undefined> {
     const partitions = data.config.metadataPartitions;
-    if (!partitions.includes(MetadataPartition.files)) {return undefined;}
+    // Up to version 5 its logs have deletes in a format of Java's own. Such tables are only read, which works from the files as well.
+    if (!partitions.includes(MetadataPartition.files) || data.config.version < 6) {return undefined;}
     const storage = subStorage(data.storage, METADATA_FOLDER);
     const config = await readTableConfig(storage, signal);
     if (!config) {return undefined;}
