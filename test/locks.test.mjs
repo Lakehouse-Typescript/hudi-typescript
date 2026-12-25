@@ -92,7 +92,7 @@ describe('locks', () => {
         import { readFile, writeFile } from 'node:fs/promises';
         const [{ FileStorage }, { acquireLock }, { Settings }, { TableConfig }] = await Promise.all(['fs-storage', 'locks', 'settings', 'table-config']
           .map((name) => import(new URL('../dist/' + name + '.js', ${JSON.stringify(import.meta.url)}))));
-        const [folder, rounds, stay] = process.argv.slice(1);
+        const [folder, rounds, stay] = process.argv.slice(2);
         const storage = new FileStorage(folder);
         const settings = new Settings(new TableConfig(new Map(${JSON.stringify([['hoodie.table.name', 't'], ['hoodie.table.type', 'COPY_ON_WRITE'], ['hoodie.table.version', '9']])})));
         for (let round = 0; round < Number(rounds); round++) {
@@ -103,7 +103,9 @@ describe('locks', () => {
           await writeFile(folder + '/count', String(count + 1));
           await lock.release();
         }`;
-      const start = (...args) => spawn(process.execPath, ['--input-type=module', '-e', script, '--', folder, ...args], { stdio: ['ignore', 'pipe', 'inherit'] });
+      const file = join(folder, 'writer.mjs');
+      await writeFile(file, script);
+      const start = (...args) => spawn(process.execPath, [file, folder, ...args], { stdio: ['ignore', 'pipe', 'inherit'] });
       const ended = (child) => new Promise((resolve) => {child.on('exit', resolve);});
       const codes = await Promise.all(Array.from({ length: 4 }, () => ended(start('10'))));
       assert.deepEqual(codes, [0, 0, 0, 0]);
