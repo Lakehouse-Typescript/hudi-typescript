@@ -25,9 +25,9 @@ describe('filters after a change of a type', () => {
       const kind = typeof wide === 'string' ? wide : wide.type;
       test(`${from} to ${kind} in a ${type} table`, async () => {
         const schema = s.struct({ id: s.string(), part: s.string(), v: s[from]().nullable() });
-        const row = (v, index) => ({ id: `${index}`, part: `p${index}`, v });
+        const row = (v, index) => ({ id: `${index}`, part: `p${index % 3}`, v });
         const empty = await createTable(new MemoryStorage(), schema, { type, recordKey: 'id', partitionBy: 'part' });
-        // Each value is in a file of its own, and some of them come from an update.
+        // Files have several values, whose order can change with the type. Some of them come from an update.
         const filled = await (await empty.append([...values.map((_, index) => row(values[0], index)), row(null, 99)])).upsert(values.map(row).slice(1));
         const table = await filled.changeColumn('v', { type: to });
         const rows = await table.read();
