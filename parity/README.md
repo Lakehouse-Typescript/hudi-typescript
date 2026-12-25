@@ -29,13 +29,14 @@ folder, and `MAVEN_MIRROR` for another source of the bundle.
 | `node parity/histories.mjs` | Makes tables with random settings and lets this package, Spark, and hudi-rs change them in turn. After each step it compares the rows with a plain list, reads the table in the other engines, and checks the metadata table. At the end it goes back to each state and replays all changes. |
 | `node parity/histories.mjs --repeats` | The same with many rows per key, written by this package and read by all. |
 | `node parity/columns.mjs` | Adds, drops, renames, and widens columns with this package and Spark, writes in between, and compares rows and filters. |
+| `node parity/plans.mjs` | This package or Spark plans a compaction or a clustering, both write while it waits, and the other one carries it out. Some plans of this package come from a writer that was stopped halfway. |
 | `node parity/kills.mjs` | Stops a writer after each single change to the storage. The table must read as before or as after the write, and the next writer must go on and clean up. `--spark 20` also hands every 20th table to Spark. |
 | `node parity/writers.mjs` | Lets several processes write to one table, kills them at random moments, and accounts for every write. |
 | `python -I parity/functions.py` | Prints what Spark makes of many values with each function of filters and expression indexes. The unit tests replay it from `test/fixtures/functions.json`. |
 | `node parity/speed.mjs` | Times this package and hudi-rs on the same rows. |
 
-`histories.mjs`, `columns.mjs`, and `kills.mjs` take `--from` and `--to`, the
-first and the last seed. A seed gives the same settings and steps each time, so
+`histories.mjs`, `columns.mjs`, `plans.mjs`, and `kills.mjs` take `--from` and
+`--to`, the first and the last seed. A seed gives the same settings and steps each time, so
 a failure can be run again.
 
 ## Results
@@ -58,6 +59,9 @@ Spark 3.5.8 and hudi-rs 0.7.
   repeated keys, give the same rows everywhere after each step.
 - **Changed columns.** 120 histories in which this package and Spark change the
   columns in turn give the same rows and filter results.
+- **Plans.** 140 tables have the same rows everywhere. This package carried out
+  52 plans of Spark, and Spark 28 of this package, 27 of them begun by a writer
+  that was stopped.
 - **Kills.** Ten seeds with 8,673 stopped writers leave whole tables, and the
   next writer goes on in each of them. For 152 tables that was Spark.
 - **Writers.** 202 processes were killed in the middle of a write. All 3,250

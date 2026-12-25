@@ -53,6 +53,9 @@ def with_spark():
             frame = frame.where(request['where']) if 'where' in request else frame
             names = [name for name in frame.columns if not name.startswith('_hoodie_')]
             return [json.loads(row[0]) for row in frame.select(to_json(struct(*names), {'ignoreNullFields': 'false'})).collect()]
+        if request['op'] == 'sql':
+            spark.sql(request['statement']).collect()
+            return None
         if request['op'] == 'alter':
             name = 'changed_' + os.path.basename(request['path'])
             spark.sql(f'drop table if exists {name}')
