@@ -9,9 +9,11 @@ import { Condition } from './predicate.js';
 import type { RowFilter } from './predicate.js';
 import type { ReadOptions } from './read-options.js';
 import { rowBuilder, rowReader } from './row-values.js';
+import { wantedKeys } from './row-keys.js';
 import type { Row } from './schema-builder.js';
 import { fieldOf } from './schema.js';
 import type { HudiField } from './schema.js';
+import type { Settings } from './settings.js';
 import { SliceReader, selectRows } from './slice-reader.js';
 import type { Batch, SlicePlan } from './slice-reader.js';
 import type { FileIds, Snapshot } from './snapshot.js';
@@ -113,7 +115,7 @@ export function fileIds(stats: Iterable<readonly [partition: string, files: read
 }
 
 /** @internal */
-export interface ReaderOptions extends Pick<SlicePlan, 'within' | 'condition' | 'blobContent' | 'signal'> {
+export interface ReaderOptions extends Pick<SlicePlan, 'within' | 'condition' | 'keys' | 'blobContent' | 'signal'> {
   readonly merge: RowMerge | undefined;
 }
 
@@ -131,8 +133,20 @@ export function sliceReader(
   });
 }
 
+/** @internal What a scan is made from. */
+export interface ScanSource {
+  readonly snapshot: Snapshot;
+  readonly settings: Settings;
+  readonly merge: RowMerge | undefined;
+  /** Asks indexes for the file groups with matching rows. */
+  readonly lookup?: ((condition: Condition, keys: readonly string[] | undefined) => Promise<FileIds | undefined>) | undefined;
+}
+
+const inBoth = (left: FileIds, right: FileIds): FileIds => new Map(Array.from(left, ([partition, own]) =>
+  [partition, new Set([...own].filter((fileId) => right.get(partition)?.has(fileId)))]));
+
 /** @internal */
-export async function planScan(latest: Snapshot, options: ReadOptions, merge: RowMerge | undefined): Promise<Scan> {
+export async function planScan({ snapshot: latest, settings, merge, lookup }: ScanSource, options: ReadOptions): Promise<Scan> {
   const { columns: names, where, limit = Infinity, mode = 'snapshot', since, until, signal } = options;
   signal?.throwIfAborted();
   if (limit !== Infinity && (!Number.isSafeInteger(limit) || limit < 0)) {throw invalid('limit must be a whole number');}
@@ -155,8 +169,12 @@ export async function planScan(latest: Snapshot, options: ReadOptions, merge: Ro
   const condition = filter instanceof Condition ? filter : undefined;
   const rowTest = typeof filter === 'function' ? filter : undefined;
   const required = withColumns(columns, condition?.columns ?? (rowTest ? snapshot.schema.fields.map(({ name }) => name) : []), snapshot);
-  const reader = sliceReader(snapshot, required, { merge, condition, signal, within: within && ((instant) => within.has(instant)) });
-  const slices = limit === 0 || within?.size === 0 ? [] : await snapshot.slices({ condition, baseOnly, groups, signal });
+  const keys = condition && wantedKeys(condition, snapshot.config, snapshot.stored.fields, settings);
+  // A row that the log files deleted is gone from the indexes, and still in the base files.
+  const found = condition && lookup && !baseOnly && snapshot === latest ? await lookup(condition, keys) : undefined;
+  if (found) {groups = groups ? inBoth(groups, found) : found;}
+  const reader = sliceReader(snapshot, required, { merge, condition, keys, signal, within: within && ((instant) => within.has(instant)) });
+  const slices = limit === 0 || within?.size === 0 ? [] : await snapshot.slices({ condition, keys, baseOnly, groups, signal });
   const build = rowTest && rowBuilder(required);
   return {
     slices: sortSlices(slices), reader, columns, limit, options,

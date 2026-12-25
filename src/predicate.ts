@@ -380,6 +380,20 @@ function* conditionsOf(item: Predicate): Generator<ColumnCondition> {
   else {yield item;}
 }
 
+function listedValues(item: Predicate, column: string, type: HudiType): unknown[] | undefined {
+  if (item.op === 'not') {return undefined;}
+  if ('predicates' in item) {
+    const lists = item.predicates.map((child) => listedValues(child, column, type));
+    if (item.op === 'or') {return lists.every((list) => list !== undefined) ? [...new Set(lists.flat())] : undefined;}
+    return lists.reduce((least, list) => least && (!list || least.length <= list.length) ? least : list, undefined);
+  }
+  if (item.column !== column || item.function !== undefined || item.op !== 'eq' && item.op !== 'in') {return undefined;}
+  const given: readonly unknown[] = 'values' in item ? item.values : 'value' in item ? [item.value] : [];
+  const inputs = given.filter((value) => value !== null && value !== undefined && !(wholeNumbers.has(kindOf(type)) && typeof value === 'number' && !Number.isInteger(value)));
+  const values = inputs.map((value) => literal(value, type, column));
+  return floats.has(kindOf(type)) || values.some(({ isFiner }) => isFiner) ? undefined : [...new Set(values.map(({ value }) => value))];
+}
+
 /** @internal What a function makes of a column that a condition tests. */
 export interface TestedResult {
   readonly column: string;
@@ -409,6 +423,12 @@ export class Condition {
 
   static parse(filter: string | Predicate, schema: readonly HudiField[]): Condition {
     return new Condition(typeof filter === 'string' ? parseFilter(filter) : filter, schema);
+  }
+
+  /** Values of a column of which every matching row has one. Undefined if the condition leaves that open. */
+  listed(column: string): unknown[] | undefined {
+    const path = columnPath(this.schema, column);
+    return path && listedValues(this.predicate, column, path.type);
   }
 
   /** Binds the condition to vectors that belong to these columns. */

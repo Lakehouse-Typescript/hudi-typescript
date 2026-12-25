@@ -1,5 +1,5 @@
 import { BinaryReader, compileRecordDecoder } from './avro-binary.js';
-import { openBaseFile } from './base-file.js';
+import { mightHold, openBaseFile } from './base-file.js';
 import type { StoredRows } from './base-file.js';
 import { joinSummaries, summarizeColumn } from './column-stats.js';
 import { corrupt, UnsupportedHudiFeatureError } from './errors.js';
@@ -53,6 +53,8 @@ export interface SlicePlan {
   readonly within?: ((instant: string) => boolean) | undefined;
   /** Only rows for which it holds. Its columns are among the returned ones. */
   readonly condition?: Condition | undefined;
+  /** Only rows with one of these record keys matter. The condition already says so. */
+  readonly keys?: readonly string[] | undefined;
   /** The columns with the names they have in a file that a commit wrote. */
   readonly aligned?: ((columns: readonly HudiField[], stored: HudiStruct, instant: string) => Promise<readonly HudiField[]>) | undefined;
   /** Reads the bytes of blobs that Lance files hold, which rows that move to another file need. */
@@ -207,7 +209,7 @@ export class SliceReader {
   private async* merged(slice: FileSlice): AsyncGenerator<Batch, void, undefined> {
     const { plan } = this;
     if (slice.logs.length === 0) {
-      if (slice.base) {yield* this.readBase(slice.base, plan.within ? this.required : plan.columns, 'rows');}
+      if (slice.base) {yield* this.readBase(slice.base, plan.within ? this.required : plan.columns, 'rows', plan.keys);}
       return;
     }
     const { changes, merger, positional, complete, partial } = await this.changes(slice);
@@ -215,7 +217,8 @@ export class SliceReader {
       const keyOf = keyReader(this.keyNames, this.keySlots);
       // Changes to some columns lack the key columns until they meet their row in the base file.
       const pruning = changes.size === 0 ? 'rows' : this.testsKeys && !partial ? 'groups' : 'none';
-      for await (const found of this.readBase(slice.base, changes.size > 0 || plan.within ? this.required : plan.columns, pruning)) {
+      const keys = partial ? undefined : plan.keys;
+      for await (const found of this.readBase(slice.base, changes.size > 0 || plan.within ? this.required : plan.columns, pruning, keys)) {
         const batch = complete ? found : { start: found.start, ...this.written(found) };
         yield changes.size === 0 ? batch : this.mergeBatch(batch, changes, merger, positional ? (_, row) => batch.start + row : keyOf);
       }
@@ -242,13 +245,14 @@ export class SliceReader {
 
   /**
    * With `rows`, no change will be applied to the rows, so those that do not match the condition can stay out. With
-   * `groups`, no change can make the condition hold, so row groups without a match can.
+   * `groups`, no change can make the condition hold, so row groups without a match can. A file without any of the keys can always.
    */
   private async* readBase(
-    base: BaseFile, columns: readonly HudiField[], pruning: 'rows' | 'groups' | 'none',
+    base: BaseFile, columns: readonly HudiField[], pruning: 'rows' | 'groups' | 'none', keys?: readonly string[],
   ): AsyncGenerator<Batch & { readonly start: number }, void, undefined> {
     const { storage, signal, condition, blobContent } = this.plan;
     const file = await openBaseFile(storage, base, { blobContent, signal });
+    if (keys && !mightHold(file, keys, keys.length)) {return;}
     const fields = await this.aligned(columns, file.schema, base.instant);
     const folder = new Map(this.folderColumns(base.partition, fields, file.schema));
     const prune = pruning === 'none' ? undefined : condition;

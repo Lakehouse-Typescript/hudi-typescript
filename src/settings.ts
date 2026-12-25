@@ -4,13 +4,15 @@ import type { TableConfig } from './table-config.js';
 /** Settings of Hudi by their own names, such as `hoodie.parquet.max.file.size`. */
 export interface HudiSettings {
   readonly [key: `hoodie.${string}`]: string | number | boolean | undefined;
+  /** The time zone in which the functions of expression indexes see timestamps. Defaults to that of the process. */
+  readonly 'spark.sql.session.timeZone'?: string | undefined;
 }
 
 /** @internal Picks the `hoodie.*` entries out of an options object. */
 export function takeSettings(options: object): Map<string, string> {
   const settings = new Map<string, string>();
   for (const [key, value] of Object.entries(options) as [string, unknown][]) {
-    if (!key.startsWith('hoodie.') || value === undefined) {continue;}
+    if (!key.startsWith('hoodie.') && key !== 'spark.sql.session.timeZone' || value === undefined) {continue;}
     if (typeof value !== 'string' && typeof value !== 'number' && typeof value !== 'boolean') {
       throw invalid(`${key} takes text, a number or a boolean`);
     }

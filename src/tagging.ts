@@ -1,5 +1,4 @@
-import { BLOOM_FILTER_FOOTER_KEY, BLOOM_FILTER_TYPE_FOOTER_KEY, parseBloomFilter } from './bloom-filter.js';
-import { openBaseFile } from './base-file.js';
+import { mightHold, openBaseFile } from './base-file.js';
 import { BucketIndex } from './bucket-index.js';
 import { compareUtf8 } from './bytes.js';
 import { statsRange } from './column-range.js';
@@ -17,10 +16,10 @@ import { mapParallel } from './parallel.js';
 import type { ColumnVector } from './parquet-read.js';
 import { fieldOf, RECORD_KEY_FIELD } from './schema.js';
 import type { HudiField } from './schema.js';
-import type { RowMerge, SliceSource } from './scan.js';
+import type { ReaderOptions, RowMerge, SliceSource } from './scan.js';
 import { sliceReader } from './scan.js';
 import type { Settings } from './settings.js';
-import type { FileIds, Snapshot } from './snapshot.js';
+import type { FileIds, SliceQuery, Snapshot } from './snapshot.js';
 import type { TableConfig } from './table-config.js';
 
 /** @internal How a writer finds the rows that are there already. */
@@ -86,15 +85,16 @@ export async function* sliceKeys(source: SliceSource, slice: FileSlice, merge: R
   for await (const { keys } of keyedRows(source, slice, [], merge, signal)) {yield keys;}
 }
 
-/** @internal Reads some columns of a slice's rows with their keys, a part at a time. */
+/** @internal Reads some columns of a slice's rows with their keys, a part at a time. A condition can only be about the key columns. */
 export async function* keyedRows(
   source: SliceSource, slice: FileSlice, wanted: readonly HudiField[], merge: RowMerge | undefined, signal?: AbortSignal,
+  only?: Pick<ReaderOptions, 'condition' | 'keys'>,
 ): AsyncGenerator<{ readonly keys: ColumnVector; readonly columns: readonly ColumnVector[] }, void, undefined> {
   const own = keyFields(source);
   const fields = [...own, ...wanted.filter(({ name }) => !own.some((field) => field.name === name))];
   const keys = keyColumn(source.config, own);
   const slots = wanted.map(({ name }) => fields.findIndex((field) => field.name === name));
-  for await (const { rows, columns } of sliceReader(source, fields, { merge, signal }).read(slice)) {
+  for await (const { rows, columns } of sliceReader(source, fields, { ...only, merge, signal }).read(slice)) {
     yield { keys: keys(columns, rows), columns: slots.map((slot) => columns[slot] as ColumnVector) };
   }
 }
@@ -163,7 +163,10 @@ export class RowFinder {
     return located;
   }
 
-  private async slicesOf(rows: readonly number[], partitions: readonly string[] | undefined, among?: FileIds): Promise<FileSlice[]> {
+  /** The slices that rows can be in, by their partitions. */
+  async slicesOf(
+    rows: readonly number[], partitions: readonly string[] | undefined, among?: FileIds, query: Pick<SliceQuery, 'condition' | 'keys'> = {},
+  ): Promise<FileSlice[]> {
     const { snapshot, signal } = this;
     let folders: Iterable<string> | undefined;
     if (partitions) {
@@ -171,7 +174,7 @@ export class RowFinder {
       for (const row of rows) {wanted.add(partitions[row] as string);}
       folders = wanted;
     }
-    if (!folders) {return snapshot.slices({ ...(among && { groups: among }), signal });}
+    if (!folders) {return snapshot.slices({ ...query, ...(among && { groups: among }), signal });}
     const known = new Set(await snapshot.partitions(signal));
     const groups = new Map<string, ReadonlySet<string>>();
     const present = [...folders].filter((partition) => known.has(partition));
@@ -180,7 +183,7 @@ export class RowFinder {
       const own = groups.get(partition) as Set<string> | undefined;
       if (own) {own.add(fileId);} else {groups.set(partition, new Set([fileId]));}
     }
-    return snapshot.slices({ groups, signal });
+    return snapshot.slices({ ...query, groups, signal });
   }
 
   private async findRecords({ keys, partitions, rows }: Wanted, among?: FileIds): Promise<Located> {
@@ -269,22 +272,11 @@ export class RowFinder {
       }
     };
     // A deleted row in the base file counts: its key comes back with a change to the same file group.
-    if (slice.base && await this.mightContain(slice.base, wanted)) {
+    if (slice.base && mightHold(await openBaseFile(snapshot.storage, slice.base, { signal }), wanted.keys(), wanted.size)) {
       for await (const keys of sliceKeys(snapshot, { ...slice, logs: [] }, merge, signal)) {take(keys);}
     }
     if (!slice.base || slice.logs.length > 0 && (this.isBucketed || await logsHave(snapshot, slice, 'numInserts', signal))) {for await (const keys of sliceKeys(snapshot, slice, merge, signal)) {take(keys);}}
     return [...found];
-  }
-
-  /** Asks the Bloom filter in the file's footer, where that is less work than reading the keys. */
-  private async mightContain(base: BaseFile, wanted: KeyMap): Promise<boolean> {
-    if (wanted.size > 1000) {return true;}
-    const file = await openBaseFile(this.snapshot.storage, base, { signal: this.signal });
-    const text = file.property(BLOOM_FILTER_FOOTER_KEY);
-    if (text === undefined || file.rows < wanted.size * 100) {return true;}
-    const filter = parseBloomFilter(text, file.property(BLOOM_FILTER_TYPE_FOOTER_KEY));
-    for (const key of wanted.keys()) {if (filter.mightContain(key)) {return true;}}
-    return false;
   }
 
   /** A row that was deleted in one file group and written to another later is only in the later one. */

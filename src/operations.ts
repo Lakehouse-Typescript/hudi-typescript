@@ -1,13 +1,16 @@
 import type { Draft } from './draft.js';
 import { HudiError, invalid } from './errors.js';
 import type { FileSlice } from './file-view.js';
-import { keyGenerator } from './key-generator.js';
+import { indexedGroups } from './index-lookup.js';
+import type { LookupSource } from './index-lookup.js';
 import { mapParallel } from './parallel.js';
 import type { ColumnVector } from './parquet-read.js';
 import { partitionFolders } from './partition-names.js';
 import { Condition } from './predicate.js';
 import type { RowFilter } from './predicate.js';
 import type { ProgressCallback } from './progress.js';
+import { needsKey, readKeys, wantedKeys } from './row-keys.js';
+import type { RowKey } from './row-keys.js';
 import { rowBuilder, rowReader } from './row-values.js';
 import { sliceReader } from './scan.js';
 import type { RowMerge } from './scan.js';
@@ -15,7 +18,7 @@ import type { Row } from './schema-builder.js';
 import { fieldOf, sameType } from './schema.js';
 import type { HudiField, HudiStruct } from './schema.js';
 import { takeSettings } from './settings.js';
-import type { HudiSettings, Settings } from './settings.js';
+import type { HudiSettings } from './settings.js';
 import type { Snapshot } from './snapshot.js';
 import type { TableConfig } from './table-config.js';
 import type { Located } from './tagging.js';
@@ -50,12 +53,6 @@ export interface UpsertOptions<WriteRow extends object = Row> extends WriteOptio
   /** Rows for which this is true take the row with their key away. */
   readonly deleteWhen?: (row: Readonly<WriteRow>) => boolean;
 }
-
-/**
- * The key of a row: the value of the key column, or an object with all key columns. An object that has the partition columns
- * too, such as a whole row, is looked for in its partition only.
- */
-export type RowKey = string | number | bigint | Date | Uint8Array | object;
 
 export type DeleteOptions<RowType extends object = Row> = WriteOptions & (
   { readonly where: RowFilter<RowType>; readonly keys?: undefined } | { readonly keys: Iterable<RowKey>; readonly where?: undefined }
@@ -132,10 +129,6 @@ class HeldRows<RowType extends object> {
     this.held = { batch, rows, dropped: batch.rows - rows.length };
     return this.held;
   }
-}
-
-function needsKey({ recordKeyFields }: TableConfig, what: string): void {
-  if (recordKeyFields.length === 0) {throw new HudiError('INVALID_OPERATION', `${what} needs a table with a recordKey`);}
 }
 
 const edit = (edits: Map<FileSlice, GroupEdit>, slice: FileSlice): GroupEdit => {
@@ -239,37 +232,6 @@ async function writeLocated(writer: TableWriter, batch: WriteBatch, rows: readon
   return writer.draft({ clashes: writer.clashes(batch, inserts) });
 }
 
-/** Keys that were given as values or objects, in the table's own form. */
-function readKeys(config: TableConfig, settings: Settings, schema: HudiStruct, keys: Iterable<RowKey>): { keys: string[]; partitions: string[] | undefined } {
-  const top = (names: readonly string[]): string[] => [...new Set(names.map((name) => fieldOf(schema, name) ? name : name.split('.')[0] as string))];
-  const keyNames = top(config.recordKeyFields);
-  const partitionNames = top(config.partitionSpec.map(({ name }) => name));
-  const [only] = keyNames;
-  const isPlain = (key: unknown): key is Row => isRecord(key) && !(key instanceof Date) && !(key instanceof Uint8Array);
-  const list = Array.from(keys, (key): Row => {
-    if (isPlain(key)) {return key;}
-    if (keyNames.length !== 1 || only === undefined || config.recordKeyFields[0] !== only) {throw invalid(`A key of this table is an object with ${config.recordKeyFields.join(', ')}`);}
-    return { [only]: key };
-  });
-  const hasPartitions = partitionNames.length > 0 && list.every((key) => partitionNames.every((name) => name in key));
-  const names = [...new Set([...keyNames, ...hasPartitions || partitionNames.length === 0 ? partitionNames : []])];
-  const fields = names.flatMap((name) => fieldOf(schema, name) ?? []);
-  const read = rowReader(fields);
-  const columns: unknown[][] = schema.fields.map(() => []);
-  const slots = fields.map((field) => schema.fields.indexOf(field));
-  for (const [row, key] of list.entries()) {
-    const values = read(Object.fromEntries(names.map((name) => [name, key[name]])));
-    for (const [index, slot] of slots.entries()) {(columns[slot] as unknown[])[row] = values[index];}
-  }
-  const generator = keyGenerator(config, schema.fields, settings.get);
-  const { key } = generator;
-  if (!key) {throw new HudiError('INVALID_OPERATION', 'Keys need a table with a recordKey');}
-  return {
-    keys: list.map((_, row) => key(columns, row)),
-    partitions: hasPartitions || partitionNames.length === 0 ? list.map((_, row) => generator.partition(columns, row)) : undefined,
-  };
-}
-
 /** @internal */
 export async function deleteRows(context: WriteContext, options: DeleteOptions): Promise<string | undefined> {
   const { where, keys, signal } = options;
@@ -280,7 +242,7 @@ export async function deleteRows(context: WriteContext, options: DeleteOptions):
     if (list) {needsKey(config, 'delete with keys');}
     return { action: actionOf(config), operation: 'DELETE' };
   }, async ({ writer, transaction }) => {
-    if (where !== undefined) {return deleteWhere(writer, transaction, where, context.merge, signal);}
+    if (where !== undefined) {return deleteWhere(context, writer, transaction, where, signal);}
     const { settings, snapshot, config } = transaction;
     const { index, finder } = writer;
     const wanted = readKeys(config, settings, snapshot.schema, list as RowKey[]);
@@ -295,40 +257,52 @@ export async function deleteRows(context: WriteContext, options: DeleteOptions):
 /** What a filter makes of the columns that files have. */
 type Test = (columns: readonly ColumnVector[]) => (row: number) => boolean;
 
-/** Finds slices that may have matching rows, and the test that tells which rows match. */
+/** What a filter is about. */
+interface Matching {
+  /** Slices that may have matching rows. */
+  readonly slices: readonly FileSlice[];
+  readonly condition?: Condition;
+  /** The only record keys that matching rows can have. */
+  readonly keys?: readonly string[] | undefined;
+  /** Tells which rows match. Undefined if all do. */
+  readonly test?: Test;
+}
+
 async function matching(
-  { snapshot, signal }: Transaction, where: RowFilter | undefined, fields: readonly HudiField[],
-): Promise<{ slices: readonly FileSlice[]; condition: Condition | undefined; test: Test | undefined }> {
-  if (where === undefined) {return { slices: await snapshot.slices({ signal }), condition: undefined, test: undefined };}
+  { merge, uniqueKeys }: WriteContext, { snapshot, settings, definitions, signal }: Transaction, where: RowFilter | undefined, fields: readonly HudiField[],
+): Promise<Matching> {
+  if (where === undefined) {return { slices: await snapshot.slices({ signal }) };}
   if (typeof where !== 'function') {
     const condition = Condition.parse(where, snapshot.stored.fields);
-    return { slices: await snapshot.slices({ condition, signal }), condition, test: condition.tester(fields) };
+    const keys = wantedKeys(condition, snapshot.config, snapshot.stored.fields, settings);
+    const source: LookupSource = { snapshot, settings, merge, signal, definitions: async () => definitions };
+    const groups = uniqueKeys ? await indexedGroups(source, condition, keys) : undefined;
+    return { slices: await snapshot.slices({ condition, keys, groups, signal }), condition, keys, test: condition.tester(fields) };
   }
   const build = rowBuilder(snapshot.schema.fields);
   const offset = fields.length - snapshot.schema.fields.length;
-  return { slices: await snapshot.slices({ signal }), condition: undefined, test: (columns) => (row) => where(build(columns.slice(offset), row)) };
+  return { slices: await snapshot.slices({ signal }), test: (columns) => (row) => where(build(columns.slice(offset), row)) };
 }
 
 /** Whether a slice has a row for which the filter holds. */
-async function hasMatch(snapshot: Snapshot, slice: FileSlice, { condition, test, merge, signal }: {
-  readonly condition: Condition | undefined; readonly test: Test | undefined; readonly merge: RowMerge | undefined; readonly signal: AbortSignal | undefined;
-}): Promise<boolean> {
-  if (!condition || !test) {return true;}
+async function hasMatch(snapshot: Snapshot, slice: FileSlice, { condition, keys }: Matching, merge: RowMerge | undefined, signal: AbortSignal | undefined): Promise<boolean> {
+  if (!condition) {return true;}
   const fields = condition.columns.flatMap((name) => fieldOf(snapshot.stored, name) ?? []);
-  for await (const { rows } of sliceReader(snapshot, fields, { merge, condition, signal }).read(slice)) {if (rows > 0) {return true;}}
+  for await (const { rows } of sliceReader(snapshot, fields, { merge, condition, keys, signal }).read(slice)) {if (rows > 0) {return true;}}
   return false;
 }
 
 async function deleteWhere(
-  writer: TableWriter, transaction: Transaction, where: RowFilter, merge: RowMerge | undefined, signal: AbortSignal | undefined,
+  context: WriteContext, writer: TableWriter, transaction: Transaction, where: RowFilter, signal: AbortSignal | undefined,
 ): Promise<Draft | undefined> {
   const { snapshot, config } = transaction;
   const { groups } = writer;
-  const { slices, condition, test } = await matching(transaction, where, groups.stored);
+  const found = await matching(context, transaction, where, groups.stored);
+  const { slices, test } = found;
   const appends = config.type === 'merge-on-read';
   await mapParallel(slices, 4, async (slice) => {
     if (!appends) {
-      if (!await hasMatch(snapshot, slice, { condition, test, merge, signal })) {return;}
+      if (!await hasMatch(snapshot, slice, found, context.merge, signal)) {return;}
       await writer.editGroup(slice, ({ rows, columns }) => {
         const matches = (test as Test)(columns);
         const gone = new Map<number, null>();
@@ -375,7 +349,8 @@ export async function update(context: WriteContext, { where, values: given, ...o
   return write(context, options, (config) => ({ action: actionOf(config), operation: 'UPSERT' }), async ({ writer, transaction }) => {
     const { snapshot, config } = transaction;
     const { groups, fields, generator } = writer;
-    const { slices, condition, test } = await matching(transaction, where, groups.stored);
+    const found = await matching(context, transaction, where, groups.stored);
+    const { slices, test } = found;
     const read = changeReader(snapshot.schema);
     const fixed = typeof given === 'function' ? undefined : read(given);
     const build = rowBuilder(fields);
@@ -419,7 +394,7 @@ export async function update(context: WriteContext, { where, values: given, ...o
     };
     await mapParallel(slices, 4, async (slice) => {
       if (config.type === 'merge-on-read' && writer.canLogUpdates && await logged(slice)) {return;}
-      if (!await hasMatch(snapshot, slice, { condition, test, merge: context.merge, signal })) {return;}
+      if (!await hasMatch(snapshot, slice, found, context.merge, signal)) {return;}
       await writer.editGroup(slice, ({ rows, columns, keys }) => {
         const matches = test?.(columns);
         const edits = new Map<number, readonly unknown[] | null>();

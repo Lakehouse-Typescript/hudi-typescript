@@ -3,13 +3,19 @@ import type { ChangeOptions, RowChange } from './changes.js';
 import { invalid } from './errors.js';
 import { readHistory } from './history.js';
 import type { HistoryOptions, HudiCommit } from './history.js';
+import { IndexDefinitions } from './index-definitions.js';
+import { indexedGroups } from './index-lookup.js';
+import type { LookupSource } from './index-lookup.js';
+import { readByKey, readByKeys } from './key-read.js';
 import { toInstantTime } from './instant.js';
-import type { ColumnarBatch, ColumnarScanOptions, ReadColumnName, ReadOptions, SelectedRow, TimeInput } from './read-options.js';
+import type { ColumnarBatch, ColumnarScanOptions, KeyReadOptions, ReadColumnName, ReadOptions, SelectedRow, TimeInput } from './read-options.js';
+import type { RowKey } from './row-keys.js';
 import { rowBuilder, valueReader } from './row-values.js';
 import { planScan, scanBatches } from './scan.js';
-import type { RowMerge } from './scan.js';
+import type { RowMerge, Scan } from './scan.js';
 import type { Row } from './schema-builder.js';
 import type { HudiField, HudiStruct } from './schema.js';
+import { Settings } from './settings.js';
 import { Snapshot } from './snapshot.js';
 import type { HudiTableType, TableConfig } from './table-config.js';
 import { same } from './values.js';
@@ -57,6 +63,24 @@ export class HudiTableReader<RowType extends object = Row> {
   /** The settings in `hoodie.properties`. */
   get properties(): Readonly<Record<string, string>> {return Object.fromEntries(this._config.properties);}
 
+  /**
+   * The row with this key. The key is the value of the key column, or an object with all key columns. Where each partition has keys of
+   * its own, the object can have the partition columns too.
+   */
+  async get<const Columns extends Names<RowType> = Names<RowType>>(
+    key: RowKey, { columns, signal }: KeyReadOptions<RowType, Columns> = {},
+  ): Promise<SelectedRow<RowType, Columns> | undefined> {
+    return await readByKey(this.source(signal), key, columns) as SelectedRow<RowType, Columns> | undefined;
+  }
+
+  /** The rows with these keys, in the order of the keys. Keys without a row are left out. */
+  async getAll<const Columns extends Names<RowType> = Names<RowType>>(
+    keys: Iterable<RowKey>, { columns, signal }: KeyReadOptions<RowType, Columns> = {},
+  ): Promise<SelectedRow<RowType, Columns>[]> {
+    if (typeof keys === 'string') {throw invalid('getAll takes a list of keys');}
+    return await readByKeys(this.source(signal), [...keys], columns) as SelectedRow<RowType, Columns>[];
+  }
+
   /** All matching rows at once. */
   async read<const Columns extends Names<RowType> = Names<RowType>>(options: ReadOptions<RowType, Columns> = {}): Promise<SelectedRow<RowType, Columns>[]> {
     const rows: SelectedRow<RowType, Columns>[] = [];
@@ -75,8 +99,20 @@ export class HudiTableReader<RowType extends object = Row> {
     }
   }
 
+  private source(signal: AbortSignal | undefined): LookupSource {
+    const { snapshot, merge, given } = this._state;
+    const { config, storage } = snapshot;
+    let definitions: Promise<IndexDefinitions> | undefined;
+    return { snapshot, merge, signal, settings: new Settings(config, given), definitions: () => definitions ??= IndexDefinitions.load(storage, config, signal) };
+  }
+
+  private plan(options: ReadOptions): Promise<Scan> {
+    const source = this.source(options.signal);
+    return planScan({ ...source, ...(this._state.uniqueKeys && { lookup: (condition, keys) => indexedGroups(source, condition, keys) }) }, options);
+  }
+
   private async* batches(options: ReadOptions) {
-    const scan = await planScan(this._state.snapshot, options, this._state.merge);
+    const scan = await this.plan(options);
     const build = rowBuilder(scan.columns);
     for await (const batch of scanBatches(scan)) {yield { batch, build };}
   }
@@ -86,7 +122,7 @@ export class HudiTableReader<RowType extends object = Row> {
     { batchSize = defaultBatch, ...options }: ColumnarScanOptions<RowType, Columns> = {},
   ): AsyncGenerator<ColumnarBatch<SelectedRow<RowType, Columns>>, void, undefined> {
     if (!Number.isSafeInteger(batchSize) || batchSize < 1) {throw invalid('batchSize must be a whole number above 0');}
-    const scan = await planScan(this._state.snapshot, options as ReadOptions, this._state.merge);
+    const scan = await this.plan(options as ReadOptions);
     const readers = scan.columns.map(({ type }) => valueReader(type));
     for await (const { rows, columns } of scanBatches(scan)) {
       for (let start = 0; start < rows; start += batchSize) {
@@ -101,7 +137,7 @@ export class HudiTableReader<RowType extends object = Row> {
   async readColumnar<const Columns extends Names<RowType> = Names<RowType>>(
     options: ReadOptions<RowType, Columns> = {},
   ): Promise<ColumnarBatch<SelectedRow<RowType, Columns>>> {
-    const scan = await planScan(this._state.snapshot, options as ReadOptions, this._state.merge);
+    const scan = await this.plan(options as ReadOptions);
     const readers = scan.columns.map(({ type }) => valueReader(type));
     const parts: ArrayLike<unknown>[][] = scan.columns.map(() => []);
     let rowCount = 0;

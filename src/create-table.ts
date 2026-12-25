@@ -42,6 +42,11 @@ export interface CreateTableOptions<Schema extends HudiStruct = HudiStruct> exte
   readonly changeDataCapture?: boolean;
   /** Keeps an index from each key to its file, for fast updates and lookups in big tables. */
   readonly recordIndex?: boolean;
+  /**
+   * Says that no two rows have the same key. Filters on key columns, and on columns with a secondary index, then go through the indexes,
+   * which know one row of each key. It holds for tables that only get rows by `upsert`, or by `append` with `duplicates` set.
+   */
+  readonly uniqueKeys?: boolean;
   /** Names folders `city=paris` rather than `paris`. */
   readonly hiveStylePartitioning?: boolean;
   /** Keeps writers apart in a way of your own. By default a lock file in the table does. */

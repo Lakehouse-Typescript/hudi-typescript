@@ -45,9 +45,9 @@ export class HudiTable<RowType extends object = Row, WriteRow extends object = R
 
   /** Runs a write and returns the table as it is then. */
   private async write(options: { readonly signal?: AbortSignal } | undefined, run: (context: WriteContext) => Promise<unknown>): Promise<HudiTable<RowType, WriteRow>> {
-    const { snapshot: { storage }, merge, given, lock } = this._state;
+    const { snapshot: { storage }, merge, given, lock, uniqueKeys } = this._state;
     let published: Published | undefined;
-    await run({ storage, merge, given, lock, onPublished: (state) => {published = state;} });
+    await run({ storage, merge, given, lock, uniqueKeys, onPublished: (state) => {published = state;} });
     // A service that runs as a part of the upkeep is a commit of its own.
     for (let next = published as Published | undefined; next; next = published) {
       published = undefined;
@@ -166,7 +166,7 @@ export async function createTable<const Schema extends HudiStruct>(
 ): Promise<HudiTable<HudiRow<Schema>, HudiWriteRow<Schema>>> {
   const storage = storageFor(location);
   await writeNewTable(storage, schema, options as CreateTableOptions);
-  const { merge, lock, signal } = options as CreateTableOptions;
+  const { merge, lock, uniqueKeys, signal } = options as CreateTableOptions;
   const given = Object.fromEntries(takeSettings(options));
-  return new HudiTable(await openState(storage, { ...given, ...(merge && { merge }), ...(lock && { lock }), ...(signal && { signal }) }));
+  return new HudiTable(await openState(storage, { ...given, ...(merge && { merge }), ...(lock && { lock }), ...(uniqueKeys && { uniqueKeys }), ...(signal && { signal }) }));
 }

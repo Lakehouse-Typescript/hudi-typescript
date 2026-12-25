@@ -9,6 +9,8 @@ export interface WriterOptions {
   /** The caller's own `hoodie.*` settings. */
   readonly given: ReadonlyMap<string, string>;
   readonly lock?: HudiLockProvider | undefined;
+  /** Whoever opened the table says that no key is there twice, so that indexes can stand in for a look at the files. */
+  readonly uniqueKeys?: boolean | undefined;
 }
 
 /** @internal A table right after a commit. */

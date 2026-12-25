@@ -1,3 +1,4 @@
+import { BLOOM_FILTER_FOOTER_KEY, BLOOM_FILTER_TYPE_FOOTER_KEY, parseBloomFilter } from './bloom-filter.js';
 import { UnsupportedHudiFeatureError } from './errors.js';
 import type { BaseFile } from './file-names.js';
 import { fileUri } from './file-uri.js';
@@ -39,4 +40,14 @@ export async function openBaseFile(
   if (extension === 'parquet') {return ParquetFile.open(source);}
   if (extension === 'lance') {return LanceFile.open(source, blobContent ? undefined : fileUri(storage, path));}
   throw new UnsupportedHudiFeatureError(`Base files in the ${extension} format cannot be read: ${path}`);
+}
+
+/** @internal False only if a file has none of the record keys, as its Bloom filter says. It is not asked where reading the keys is less work. */
+export function mightHold(file: StoredRows, keys: Iterable<string>, count: number): boolean {
+  if (count > 1000 || file.rows < count * 100) {return true;}
+  const text = file.property(BLOOM_FILTER_FOOTER_KEY);
+  if (text === undefined) {return true;}
+  const filter = parseBloomFilter(text, file.property(BLOOM_FILTER_TYPE_FOOTER_KEY));
+  for (const key of keys) {if (filter.mightContain(key)) {return true;}}
+  return false;
 }

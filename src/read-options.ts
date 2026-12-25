@@ -35,6 +35,10 @@ export interface ReadOptions<
   readonly onProgress?: ProgressCallback;
 }
 
+export type KeyReadOptions<
+  RowType extends object = Row, Columns extends readonly ReadColumnName<RowType>[] = readonly ReadColumnName<RowType>[],
+> = Pick<ReadOptions<RowType, Columns>, 'columns' | 'signal'>;
+
 export type ColumnarScanOptions<
   RowType extends object = Row, Columns extends readonly ReadColumnName<RowType>[] = readonly ReadColumnName<RowType>[],
 > = ReadOptions<RowType, Columns> & {

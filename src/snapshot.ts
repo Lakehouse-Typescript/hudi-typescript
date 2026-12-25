@@ -1,3 +1,4 @@
+import { parseBloomFilter } from './bloom-filter.js';
 import { instantDetails } from './commit-metadata.js';
 import { joinRanges, statsRange } from './column-range.js';
 import { HudiError } from './errors.js';
@@ -20,7 +21,7 @@ import type { HudiStorage } from './storage.js';
 import { checkReadable, noTable, readTableConfig } from './table-config.js';
 import type { TableConfig } from './table-config.js';
 import { tableSchema } from './table-schema.js';
-import { entriesOf, isRecord } from './text.js';
+import { decodeUtf8, entriesOf, isRecord } from './text.js';
 import { loadTimeline } from './timeline.js';
 import type { Timeline } from './timeline.js';
 import { parseDate } from './values.js';
@@ -40,6 +41,8 @@ export interface SnapshotOptions {
 /** @internal */
 export interface SliceQuery {
   readonly condition?: Condition | undefined;
+  /** The only record keys that rows can have for which the condition holds. */
+  readonly keys?: readonly string[] | undefined;
   readonly baseOnly?: boolean | undefined;
   /** Only these file groups, by partition. */
   readonly groups?: FileIds | undefined;
@@ -162,7 +165,7 @@ export class Snapshot {
   }
 
   /** The slices that hold the table's rows, without those that cannot have a row for which the condition holds. */
-  async slices({ condition, baseOnly, groups: wanted, signal }: SliceQuery = {}): Promise<FileSlice[]> {
+  async slices({ condition, keys, baseOnly, groups: wanted, signal }: SliceQuery = {}): Promise<FileSlice[]> {
     const { config, until } = this;
     const isRelevant = (partition: string): boolean => !condition || condition.match(partitionRanges(config, partition)) !== 'none';
     const partitions = (wanted ? [...wanted.keys()] : await this.partitions(signal)).filter(isRelevant);
@@ -178,7 +181,7 @@ export class Snapshot {
       const older = await replacedGroups(this.timeline, signal, await this.timeline.archived());
       this.checkPresent(slices, missing, new Map([...older, ...replaced]));
     }
-    return condition ? this.prune(slices, condition) : slices;
+    return condition ? this.prune(slices, condition, keys) : slices;
   }
 
   /** Files the snapshot may need although a later clean removed them. */
@@ -205,36 +208,54 @@ export class Snapshot {
     }
   }
 
-  private async prune(slices: FileSlice[], condition: Condition): Promise<FileSlice[]> {
-    const { metadata, versions, config, storage } = this;
-    // Statistics go by the names that columns had, and a merge function can make up values.
-    if (!metadata || versions || slices.length === 0 || config.mergeRules().mode === 'custom') {return slices;}
-    const paths = metadata.has(MetadataPartition.columnStats) ? condition.paths.filter((path) => !config.partitionFields.includes(path)) : [];
-    const filesOf = ({ base, logs }: FileSlice): (BaseFile | LogFile)[] => [...base ? [base] : [], ...logs.filter(({ cdc }) => !cdc)];
-    const files = slices.flatMap(filesOf);
+  private async prune(slices: FileSlice[], condition: Condition, keys: readonly string[] | undefined): Promise<FileSlice[]> {
+    const { metadata } = this;
+    if (!metadata) {return slices;}
     try {
-      const [stats, results] = await Promise.all([
-        paths.length > 0 ? metadata.columnStats(files, paths) : new Map<string, ReadonlyMap<string, ColumnStats>>(),
-        condition.results.size > 0 ? resultRanges(storage, config, metadata, condition.results, files) : new Map<string, FileRanges>(),
-      ]);
-      if (stats.size === 0 && results.size === 0) {return slices;}
-      return slices.filter((slice) => {
-        const own = filesOf(slice);
-        const folder = partitionRanges(config, slice.partition);
-        return condition.match(
-          (column, type) => folder(column, type) ?? rangeOfAll(own, type, (path) => {
-            const known = stats.get(path)?.get(column);
-            return known && statsRange(known, type);
-          }),
-          (key, type) => rangeOfAll(own, type, (path) => results.get(key)?.get(path)),
-        ) !== 'none';
-      });
+      const own = keys && keys.length <= 1000 && metadata.has(MetadataPartition.bloomFilters) ? await pruneByKeys(metadata, slices, keys) : slices;
+      return await this.pruneByRanges(metadata, own, condition);
     } catch (error) {
       // Somebody dropped an index since.
       if (error instanceof HudiError && error.code === 'FILE_NOT_FOUND') {return slices;}
       throw error;
     }
   }
+
+  private async pruneByRanges(metadata: MetadataTable, slices: FileSlice[], condition: Condition): Promise<FileSlice[]> {
+    const { versions, config, storage } = this;
+    // Statistics go by the names that columns had, and a merge function can make up values.
+    if (versions || slices.length === 0 || config.mergeRules().mode === 'custom') {return slices;}
+    const paths = metadata.has(MetadataPartition.columnStats) ? condition.paths.filter((path) => !config.partitionFields.includes(path)) : [];
+    const filesOf = ({ base, logs }: FileSlice): (BaseFile | LogFile)[] => [...base ? [base] : [], ...logs.filter(({ cdc }) => !cdc)];
+    const files = slices.flatMap(filesOf);
+    const [stats, results] = await Promise.all([
+      paths.length > 0 ? metadata.columnStats(files, paths) : new Map<string, ReadonlyMap<string, ColumnStats>>(),
+      condition.results.size > 0 ? resultRanges(storage, config, metadata, condition.results, files) : new Map<string, FileRanges>(),
+    ]);
+    if (stats.size === 0 && results.size === 0) {return slices;}
+    return slices.filter((slice) => {
+      const own = filesOf(slice);
+      const folder = partitionRanges(config, slice.partition);
+      return condition.match(
+        (column, type) => folder(column, type) ?? rangeOfAll(own, type, (path) => {
+          const known = stats.get(path)?.get(column);
+          return known && statsRange(known, type);
+        }),
+        (key, type) => rangeOfAll(own, type, (path) => results.get(key)?.get(path)),
+      ) !== 'none';
+    });
+  }
+}
+
+/** Leaves out base files that have none of the record keys. Log files can add more, and have no filters. */
+async function pruneByKeys(metadata: MetadataTable, slices: FileSlice[], keys: readonly string[]): Promise<FileSlice[]> {
+  const filters = await metadata.bloomFilters(slices.flatMap(({ base, logs }) => base && logs.length === 0 ? [base] : []));
+  return slices.filter(({ partition, base, logs }) => {
+    const stored = base && logs.length === 0 ? filters.get(`${partition}/${base.name}`) : undefined;
+    if (!stored) {return true;}
+    const filter = parseBloomFilter(decodeUtf8(stored.bytes), stored.type);
+    return keys.some((key) => filter.mightContain(key));
+  });
 }
 
 function removedFiles(details: unknown): (BaseFile | LogFile)[] {
