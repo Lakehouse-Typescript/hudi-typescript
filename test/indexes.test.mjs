@@ -67,6 +67,27 @@ for (const type of ['copy-on-write', 'merge-on-read']) {
       assert.deepEqual([(await count(next, 'n = 5'))[0], (await count(next, 'n = 500'))[0], (await count(next, 'n = 25'))[0]], [[], [500], []]);
     });
 
+    test('indexes of a column inside of another one', async () => {
+      const nested = s.struct({ id: s.string(), part: s.string(), place: s.struct({ zip: s.string().nullable(), no: s.integer() }).nullable() });
+      const at = (id, zip, no) => ({ id, part: id, place: zip === undefined ? null : { zip, no } });
+      const storage = new MemoryStorage();
+      const table = await (await createTable(storage, nested, { type, recordKey: 'id', partitionBy: 'part', uniqueKeys: true, recordIndex: true }))
+        .append([at('a', 'ab1', 1), at('b', 'cd2', 2), at('c', null, 3), at('d')]);
+      const indexed = await (await table.createIndex({ type: 'secondary', column: 'place.no' })).createIndex({ type: 'expression', column: 'place.zip', function: 'upper' });
+      const next = await indexed.upsert([at('b', 'ef3', 7), at('e', 'gh4', 2)]);
+      const read = storage.read.bind(storage);
+      const files = new Set();
+      storage.read = (key, ...rest) => {
+        if (!key.startsWith('.hoodie')) {files.add(key.split('/')[0]);}
+        return read(key, ...rest);
+      };
+      for (const [where, ids] of [['place.no = 2', ['e']], ['place.no = 7', ['b']], ["upper(place.zip) = 'AB1'", ['a']], ["upper(place.zip) = 'EF3'", ['b']]]) {
+        files.clear();
+        assert.deepEqual((await next.read({ where })).map(({ id }) => id), ids, where);
+        assert.deepEqual([...files], ids, where);
+      }
+    });
+
     test('an expression index skips files by the results of a function', async () => {
       const { table, count } = await build({ type });
       const where = "substring(id, 2, 1) = '3'";
