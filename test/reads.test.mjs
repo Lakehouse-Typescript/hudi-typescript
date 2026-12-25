@@ -20,6 +20,16 @@ function counted(storage) {
   return { files, storage: { ...methods, location: storage.location, read(key, ...rest) {if (!key.startsWith('.hoodie/')) {files.add(key);} return storage.read(key, ...rest);} } };
 }
 
+test('like takes every character as itself, apart from % and _', async () => {
+  const signs = [...Array.from({ length: 95 }, (_, index) => String.fromCharCode(32 + index)), '\n', 'é', '😀'];
+  const table = await (await createTable(new MemoryStorage(), s.struct({ id: s.string() }), { name: 'signs', recordKey: 'id' })).append(signs.map((sign) => ({ id: `a${sign}b` })));
+  for (const sign of signs) {
+    const pattern = ['%', '_', '\\'].includes(sign) ? `\\${sign}` : sign;
+    assert.deepEqual(await table.read({ where: { op: 'like', column: 'id', value: `%${pattern}b` } }), [{ id: `a${sign}b` }], sign);
+  }
+  assert.equal((await table.read({ where: { op: 'like', column: 'id', value: 'a_b' } })).length, signs.length);
+});
+
 describe('filters', () => {
   let table;
   before(async () => {

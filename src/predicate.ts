@@ -316,7 +316,7 @@ function bindLike(operand: Operand, pattern: string): Bound {
     }
     if (char === '\\' && index + 1 < pattern.length) {char = pattern[++index] as string;}
     plain += char;
-    source += char.replace(/[\\^$.*+?()[\]{}|/-]/gu, '\\$&');
+    source += char.replace(/[\\^$.*+?()[\]{}|/]/gu, '\\$&');
   }
   const test = new RegExp(`^(?:${source})$`, 'su');
   const compare = comparator('string');
