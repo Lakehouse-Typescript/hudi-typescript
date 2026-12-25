@@ -1,5 +1,5 @@
 import { corrupt, HudiError, invalid } from './errors.js';
-import { decimalWidth, describeType, kindOf, sameType, storedField } from './schema.js';
+import { blobStruct, decimalWidth, describeType, kindOf, sameType, storedField } from './schema.js';
 import type { HudiStruct, HudiType } from './schema.js';
 import { decodeUtf8, encodeUtf8, isRecord } from './text.js';
 
@@ -261,6 +261,7 @@ export function converter(from: HudiType, to: HudiType): Convert | undefined {
     && ['metadata', 'value'].every((name) => from.fields.some((field) => field.name === name && field.type === 'binary'))) {
     return (value) => ({ metadata: (value as Record<string, unknown>).metadata, value: (value as Record<string, unknown>).value });
   }
+  if (to === 'blob' && typeof from !== 'string' && from.type === 'struct') {return converter(from, blobStruct);}
   return convertPrimitive(from, to);
 }
 

@@ -83,6 +83,16 @@ export interface HudiStruct {
 export type HudiNested = HudiArray | HudiMap | HudiStruct;
 export type HudiType = HudiPrimitive | HudiDecimal | HudiFixed | HudiEnum | HudiVector | HudiNested;
 
+const blobReference: HudiStruct = { type: 'struct', fields: [
+  { name: 'external_path', type: 'string', nullable: false }, { name: 'offset', type: 'long', nullable: true },
+  { name: 'length', type: 'long', nullable: true }, { name: 'managed', type: 'boolean', nullable: false },
+] };
+/** @internal The Avro record that stores a blob. */
+export const blobStruct: HudiStruct = { type: 'struct', fields: [
+  { name: 'type', type: { type: 'enum', symbols: ['INLINE', 'OUT_OF_LINE'] }, nullable: false },
+  { name: 'data', type: 'binary', nullable: true }, { name: 'reference', type: blobReference, nullable: true },
+] };
+
 /** @internal A parsed JSON value of an Avro schema. */
 export type AvroJson = string | readonly AvroJson[] | { readonly [key: string]: unknown };
 

@@ -1,5 +1,5 @@
 import { corrupt, HudiError, invalid } from './errors.js';
-import { describeType, storedField, vectorBytes } from './schema.js';
+import { blobStruct, describeType, storedField, vectorBytes } from './schema.js';
 import type { HudiField, HudiStruct, HudiType } from './schema.js';
 import { decodeUtf8, encodeUtf8 } from './text.js';
 import { decodeUnscaled, defaultValue, encodeUnscaled, encodeUnscaledMinimal, requireConverter, same } from './values.js';
@@ -195,16 +195,6 @@ function blocks(reader: BinaryReader, item: () => void): void {
 }
 
 const variantFields = ['metadata', 'value'] as const;
-const blobReference: HudiStruct = { type: 'struct', fields: [
-  { name: 'external_path', type: 'string', nullable: false }, { name: 'offset', type: 'long', nullable: true },
-  { name: 'length', type: 'long', nullable: true }, { name: 'managed', type: 'boolean', nullable: false },
-] };
-/** @internal The Avro record that stores a blob. */
-export const blobStruct: HudiStruct = { type: 'struct', fields: [
-  { name: 'type', type: { type: 'enum', symbols: ['INLINE', 'OUT_OF_LINE'] }, nullable: false },
-  { name: 'data', type: 'binary', nullable: true }, { name: 'reference', type: blobReference, nullable: true },
-] };
-
 /** Avro puts the type of a default first in the union. */
 function isNullLast(field: HudiField): boolean {
   return field.nullLast === true || field.default !== undefined;

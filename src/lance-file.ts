@@ -1,12 +1,11 @@
 import type * as LanceSdk from 'lance-typescript';
 import type { LanceFieldDescriptor, LanceFileReader, LancePageMetadata, LancePrimitiveLevelPage } from 'lance-typescript';
-import { blobStruct } from './avro-binary.js';
 import { corrupt, HudiError, UnsupportedHudiFeatureError } from './errors.js';
 import { mapParallel } from './parallel.js';
 import { constantVector } from './parquet-read.js';
 import type { ByteSource, ColumnVector, RowGroupInfo } from './parquet-read.js';
 import type { RangeOf } from './predicate.js';
-import { sameType, storedField, vectorBytes } from './schema.js';
+import { blobStruct, sameType, storedField, vectorBytes } from './schema.js';
 import type { HudiField, HudiStruct, HudiType, HudiVector } from './schema.js';
 import { decodeUtf8 } from './text.js';
 import { defaultValue, floorDiv, requireConverter, same } from './values.js';
