@@ -54,7 +54,9 @@ export class Timeline {
     // Hudi leaves saved commits on the active timeline when everything around them is archived.
     const saved = new Set(this.instants.filter(({ action }) => action === 'savepoint').map(({ time }) => time));
     // An index that is built later begins with the first instant there is.
-    this.start = this.writes.find(({ time }) => !saved.has(time) && !time.startsWith(FIRST_INSTANTS))?.time ?? '';
+    const own = this.writes.filter(({ time }) => !time.startsWith(FIRST_INSTANTS));
+    // A restore can leave only saved commits.
+    this.start = (own.find(({ time }) => !saved.has(time)) ?? own.at(-1))?.time ?? '';
   }
 
   /** The timeline with one more instant. */
