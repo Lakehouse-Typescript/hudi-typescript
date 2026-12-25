@@ -23,6 +23,23 @@ for (const type of ['copy-on-write', 'merge-on-read']) {
       assert.deepEqual(await third.read({ since: last.completionTime }), []);
     });
 
+    it('starts at commits that are in the archive', async () => {
+      const settings = { 'hoodie.clean.commits.retained': 1, 'hoodie.keep.min.commits': 2, 'hoodie.keep.max.commits': 3 };
+      for (const tableVersion of [8, 9]) {
+        let table = await create({ type, tableVersion, ...settings });
+        for (let n = 0; n < 9; n++) {table = await table.upsert([row(`k${n}`, n), ...n % 3 === 2 ? [row('k0', n, BigInt(n))] : []]);}
+        const commits = (await table.history({ archived: true })).filter(({ action }) => action !== 'clean').reverse();
+        const active = (await table.history()).filter(({ action }) => action !== 'clean');
+        assert.equal(commits.length, 9);
+        assert.ok(active.length < 9);
+        for (const [index, { completionTime }] of commits.entries()) {
+          // The last commit with k0 is number 8, and it wrote the file anew without changing the other rows.
+          const wanted = Array.from({ length: 8 - index }, (_, more) => `k${index + 1 + more} ${index + 1 + more}`);
+          assert.deepEqual(sorted(await table.read({ since: completionTime })), [...index < 8 ? ['k0 8'] : [], ...wanted].sort(), `version ${tableVersion}, after commit ${index}`);
+        }
+      }
+    });
+
     it('keeps rows with the same key apart', async () => {
       const first = await (await create({ type })).append([row('a', 1), row('a', 2), row('b', 1), row('b', 2), row('c', 1)]);
       const [start] = await first.history();
