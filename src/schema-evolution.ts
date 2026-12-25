@@ -332,6 +332,11 @@ function adopted(schema: HudiStruct, before: EvolvedSchema, instant: string): Ev
   return sameVersion(own, before) ? before : { ...own, version: instant };
 }
 
+/** @internal Spark forgets the ids of dropped columns when it changes another one. A new column must not get them, because older files have them. */
+export function sparingIds(schema: EvolvedSchema, history: readonly EvolvedSchema[]): EvolvedSchema {
+  return { ...schema, maxId: Math.max(schema.maxId, ...history.map((version) => Math.max(version.maxId, highestId(version)))) };
+}
+
 /** The version that the last commit up to an instant names. */
 async function namedVersion(timeline: Timeline, until: string | undefined, signal: AbortSignal | undefined): Promise<EvolvedSchema | undefined> {
   let fallback: string | undefined;
@@ -342,8 +347,9 @@ async function namedVersion(timeline: Timeline, until: string | undefined, signa
     if (text) {return parseEvolvedSchema(text);}
     const plain = extra.get('schema');
     if (!plain) {continue;}
-    const before = versionAt(await schemaHistory(timeline, signal), commit.time);
-    return before && adopted(cachedSchema(plain), before, commit.time);
+    const history = (await schemaHistory(timeline, signal)).filter(({ version }) => BigInt(version) <= BigInt(commit.time));
+    const before = versionAt(history, commit.time);
+    return before && adopted(cachedSchema(plain), sparingIds(before, history), commit.time);
   }
   return fallback ? parseEvolvedSchema(fallback) : until === undefined ? undefined : versionAt(await schemaHistory(timeline, signal), until);
 }

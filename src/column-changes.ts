@@ -4,7 +4,7 @@ import type { IndexDefinitions } from './index-definitions.js';
 import { indexedColumn } from './index-definitions.js';
 import { MetadataPartition } from './metadata-table.js';
 import type { SchemaNode } from './schema-builder.js';
-import { changeSchema, numberSchema, plainHistory, schemaHistory, withVersion } from './schema-evolution.js';
+import { changeSchema, numberSchema, plainHistory, schemaHistory, sparingIds, withVersion } from './schema-evolution.js';
 import type { ColumnPosition, EvolvedSchema, SchemaChange } from './schema-evolution.js';
 import { isMetaField, sameType, withoutMetaFields } from './schema.js';
 import { serviceContext } from './service.js';
@@ -88,7 +88,7 @@ async function planChange({ snapshot, config, definitions, settings, instant, si
   const { schema, versions, timeline } = snapshot;
   const history = versions ? await schemaHistory(timeline, signal) : await plainHistory(timeline, schema, signal);
   const plain = numberSchema(schema, config.metaFields);
-  let [next, current] = [plain, versions?.current ?? history[0] as EvolvedSchema];
+  let [next, current] = [plain, sparingIds(versions?.current ?? history[0] as EvolvedSchema, history)];
   let needsIds = versions !== undefined || settings.flag('hoodie.schema.on.read.enable', false);
   for (const change of changes) {
     checkChange(change, config, definitions);

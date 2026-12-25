@@ -5,7 +5,7 @@ import { MetadataTable } from '../dist/metadata-table.js';
 import { s } from '../dist/schema-builder.js';
 import { parseSchemaHistory } from '../dist/schema-evolution.js';
 import { createTable, openTable } from '../dist/table.js';
-import { decodeUtf8 } from '../dist/text.js';
+import { decodeUtf8, encodeUtf8 } from '../dist/text.js';
 
 const schema = s.struct({
   id: s.string(), city: s.string(), n: s.integer(), note: s.string().nullable(), ts: s.long(),
@@ -25,6 +25,10 @@ async function filled(options = {}) {
 
 const names = (table) => table.schema.fields.map(({ name }) => name);
 const ids = async (table, where) => (await table.read({ where })).map(({ id }) => id).sort();
+const newestSchemas = async (storage) => {
+  const newest = (await historyFiles(storage)).sort().at(-1);
+  return parseSchemaHistory(decodeUtf8(await storage.read(`.hoodie/.schema/${newest}`)));
+};
 const historyFiles = async (storage) => (await storage.list('.hoodie/.schema')).map(({ name }) => name);
 
 for (const type of ['copy-on-write', 'merge-on-read']) {
@@ -100,8 +104,7 @@ describe('changes of columns', () => {
     const { storage, table } = await filled();
     const next = await (await (await table.addColumns({ tip: s.double().nullable() })).renameColumn('note', 'remark')).append([]);
     await next.renameColumn('remark', 'comment');
-    const newest = (await historyFiles(storage)).sort().at(-1);
-    const history = parseSchemaHistory(decodeUtf8(await storage.read(`.hoodie/.schema/${newest}`)));
+    const history = await newestSchemas(storage);
     const idOf = (wanted) => history.map(({ fields }) => fields.find(({ name }) => name === wanted)?.id);
     // The first two are from before the table had ids.
     assert.equal(history.length, 4);
@@ -109,6 +112,28 @@ describe('changes of columns', () => {
     const [id] = idOf('comment');
     assert.deepEqual([idOf('comment'), idOf('remark'), idOf('note')], [[id, undefined, undefined, undefined], [undefined, id, undefined, undefined], [undefined, undefined, id, id]]);
     assert.equal(idOf('tip')[3], undefined);
+  });
+
+  test('never give a new column the id of a dropped one, which another engine may have forgotten', async () => {
+    const { storage, table } = await filled();
+    await table.dropColumn('at');
+    const highest = Math.max(...(await newestSchemas(storage)).map(({ maxId }) => maxId));
+    // Spark notes the highest id that is still there when it changes a column.
+    const forgotten = highest - 3;
+    for (const key of storage.keys().filter((name) => name.startsWith('.hoodie/.schema/'))) {
+      const { schemas } = JSON.parse(decodeUtf8(await storage.read(key)));
+      schemas[0].max_column_id = forgotten;
+      await storage.replace(key, encodeUtf8(JSON.stringify({ schemas })));
+    }
+    const commit = storage.keys().findLast((name) => name.startsWith('.hoodie/timeline/') && name.endsWith('commit'));
+    const contents = Buffer.from(await storage.read(commit)).toString('latin1');
+    const spoiled = contents.replace(`"max_column_id":${highest}`, `"max_column_id":${String(forgotten).padStart(String(highest).length)}`);
+    assert.notEqual(spoiled, contents);
+    await storage.replace(commit, Buffer.from(spoiled, 'latin1'));
+    const next = await (await openTable(storage)).addColumns({ at: s.boolean().nullable() });
+    assert.deepEqual((await next.read()).map(({ at }) => at), [null, null, null]);
+    const [newest] = await newestSchemas(storage);
+    assert.equal(newest.fields.find(({ name }) => name === 'at').id, highest + 1);
   });
 
   test('replace statistics of another type, which engines cannot put together', async () => {
