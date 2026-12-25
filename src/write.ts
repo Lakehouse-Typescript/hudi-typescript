@@ -157,17 +157,18 @@ export class TableWriter {
   }
 
   /**
-   * Whether some rows bring back keys that the group's log deletes. In a log, such a row would compete with the deleted one that is still
-   * in the base file, so the group gets a new base file instead.
+   * What of an edit can go into the log of a group. Rows whose keys the log deletes would compete there with the deleted ones that are
+   * still in the base file, so nothing can if some of them come back. Deletes of such keys have nothing to do.
    */
-  private async revives(slice: FileSlice, batch: WriteBatch, rows: readonly number[]): Promise<boolean> {
+  private async loggable(slice: FileSlice, batch: WriteBatch, edit: GroupEdit): Promise<GroupEdit | undefined> {
     const { transaction: { snapshot, signal }, merge, index, compacting } = this;
-    if (index.kind === 'records' || compacting.has(groupKey(slice.partition, slice.fileId)) || !await logsHave(snapshot, slice, 'numDeletes', signal)) {return false;}
+    if (index.kind === 'records' || compacting.has(groupKey(slice.partition, slice.fileId)) || !await logsHave(snapshot, slice, 'numDeletes', signal)) {return edit;}
     const deleted = await keysDeletedInLogs(snapshot, slice, signal);
-    const doubtful = new Set(rows.filter((row) => !batch.deleted.has(row)).map((row) => batch.keys[row] as string).filter((key) => deleted.has(key)));
-    if (doubtful.size === 0) {return false;}
-    for await (const keys of sliceKeys(snapshot, slice, merge, signal)) {for (let at = 0; at < keys.length; at++) {doubtful.delete(keys[at] as string);}}
-    return doubtful.size > 0;
+    const absent = new Set(edit.rows.map((row) => batch.keys[row] as string).filter((key) => deleted.has(key)));
+    if (absent.size === 0) {return edit;}
+    for await (const keys of sliceKeys(snapshot, slice, merge, signal)) {for (let at = 0; at < keys.length; at++) {absent.delete(keys[at] as string);}}
+    const rows = edit.rows.filter((row) => !absent.has(batch.keys[row] as string));
+    return edit.rows.some((row) => absent.has(batch.keys[row] as string) && !batch.deleted.has(row)) ? undefined : { ...edit, rows };
   }
 
   /** The keys of deletes that take a row away, rather than lose to a row with a higher ordering. */
@@ -237,7 +238,11 @@ export class TableWriter {
     const isSmall = new Set([...small.values()].flat());
     const none: GroupEdit = { rows: [], removals: new Set() };
     await mapParallel([...edits], parallelFiles, async ([slice, edit]) => {
-      if (merges && !isSmall.has(slice) && !await this.revives(slice, batch, edit.rows)) {await this.log(slice, batch, edit); return;}
+      const logged = merges && !isSmall.has(slice) ? await this.loggable(slice, batch, edit) : undefined;
+      if (logged) {
+        if (logged.rows.length + logged.removals.size > 0) {await this.log(slice, batch, logged);}
+        return;
+      }
       await this.rewriteMerged(slice, batch, edit, isSmall.has(slice) ? queues.get(slice.partition) : undefined);
     });
     await mapParallel([...small], parallelFiles, async ([partition, slices]) => {
