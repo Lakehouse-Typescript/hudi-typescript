@@ -198,6 +198,29 @@ describe('changes of columns', () => {
     });
   }
 
+  test('take statistics away from a column that can have none any more', async () => {
+    const left = async (table, column) => {
+      const metadata = await MetadataTable.open(table._state.snapshot.timeline);
+      const files = (await table._state.snapshot.slices()).flatMap(({ partition, base }) => ({ partition, name: base.name }));
+      const found = [await metadata.columnStats(files, [column]), await metadata.partitionStats(['x', 'y'], [column])];
+      return found.map((stats) => [...stats.values()].filter((columns) => columns.has(column)).length);
+    };
+    // The statistics of table version 8 have no room for these decimals.
+    const wide = s.decimal(20, 4);
+    const { table } = await filled({ tableVersion: 8 });
+    assert.deepEqual(await left(table, 'n'), [2, 2]);
+    const next = await table.changeColumn('n', { type: wide });
+    assert.deepEqual(await left(next, 'n'), [0, 0]);
+    assert.deepEqual(await ids(next, 'n = 50'), ['2']);
+    const again = await (await next.dropColumn('note')).addColumns({ note: wide.nullable() });
+    assert.deepEqual(await left(again, 'note'), [0, 0]);
+    assert.deepEqual(await ids(again, 'note is null'), ['1', '2', '3']);
+    const { table: bare } = await filled({ tableVersion: 8, 'hoodie.metadata.index.column.stats.enable': false });
+    const changed = await bare.changeColumn('n', { type: s.long() });
+    assert.deepEqual((await changed.indexes()).map(({ type }) => type), []);
+    assert.deepEqual(await ids(changed, 'n = 50'), ['2']);
+  });
+
   test('leave a table alone when nothing changes', async () => {
     const { table } = await filled();
     const next = await table.changeColumn('note', { nullable: true, type: s.string() });

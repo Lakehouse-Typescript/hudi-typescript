@@ -267,7 +267,7 @@ export async function publish(context: WriteContext, transaction: Transaction, d
       if (draft.files.length > 0 && fields.some(isUnknown)) {throw newIndex();}
       const update = { instant, draft, now, metadata, fields, sourceOf, definitions };
       const isIndexed = new Set(fields.map(({ name }) => name));
-      const moved = columns ? await movedStatistics(now, metadata, columns.moved.filter(({ field }) => isIndexed.has(field.name)), statsVersion(config, definitions), signal) : [];
+      const moved = columns ? await movedStatistics(now, metadata, columns.moved, ({ name }) => isIndexed.has(name), statsVersion(config, definitions), signal) : [];
       const changes = [
         ...(await indexChanges(update)).filter(({ partition }) => !moved.some((other) => other.partition === partition)), ...moved,
         ...values.filter(({ partition }) => metadata.has(partition)), ...await expressionChanges(entries, update),
