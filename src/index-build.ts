@@ -95,7 +95,7 @@ export class IndexBuilder {
         return [{ partition, groups: settings.number('hoodie.metadata.index.partition.stats.file.group.count', 1, 1), records: await this.partitionStats(source) }];
       case MetadataPartition.bloomFilters:
         return [{ partition, groups: settings.number('hoodie.metadata.index.bloom.filter.file.group.count', 4, 1), records: await this.bloomFilters(source, files) }];
-      case MetadataPartition.recordIndex: return this.recordIndex(source);
+      case MetadataPartition.recordIndex: return this.recordIndex(source, files.keys());
       default:
         if (partition.startsWith(MetadataPartition.secondaryIndex)) {return [await this.secondaryIndex(partition, source)];}
         if (partition.startsWith(MetadataPartition.expressionIndex)) {return [await this.expressionIndex(partition, source)];}
@@ -247,11 +247,11 @@ export class IndexBuilder {
     return keys;
   }
 
-  private async recordIndex({ now, settings, definitions }: IndexSource): Promise<IndexStart[]> {
+  private async recordIndex({ now, settings, definitions }: IndexSource, listed: Iterable<string>): Promise<IndexStart[]> {
     const partition = MetadataPartition.recordIndex;
     const byPartition = definitions.get(partition)?.options.isPartitioned === 'true';
-    const parts = new Map<string, Map<string, MetadataRecord>>();
-    if (!byPartition) {parts.set('', new Map());}
+    // Spark adds groups only for partitions that are not in the listing yet, so those without rows need theirs now.
+    const parts = new Map<string, Map<string, MetadataRecord>>(Array.from(byPartition ? listed : [''], (name) => [name, new Map()]));
     const slices = await now.slices({ signal: this.signal });
     const found = await mapParallel(slices, 4, (slice) => this.keysOf(now, slice));
     for (const [index, slice] of slices.entries()) {

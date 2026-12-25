@@ -104,3 +104,14 @@ test('indexes that the table cannot have are refused', async () => {
   await assert.rejects(table.createIndex({ type: 'column-stats', columns: ['other'] }), /other/u);
   await assert.rejects(table.createIndex({ type: 'other' }), { code: 'INVALID_ARGUMENT' });
 });
+
+test('a record index per partition has a place for partitions without rows, as Spark expects', async () => {
+  const setting = { 'hoodie.metadata.record.level.index.enable': true };
+  const storage = new MemoryStorage();
+  const empty = await createTable(storage, schema, { recordKey: 'id', partitionBy: 'name', ...setting });
+  const table = await (await empty.append([{ ...row(1), name: 'x' }, { ...row(2), name: 'y' }], setting)).deletePartitions(['x'], setting);
+  const places = () => [...new Set(storage.keys().flatMap((key) => /record_index\/\.?(record-index-.-\d+)/u.exec(key)?.[1] ?? []))].sort();
+  const next = await (await table.append([{ ...row(3), name: 'z' }], setting)).restore(table.instant, setting);
+  assert.deepEqual([(await next.indexes()).find(({ type }) => type === 'record').scope, places()], ['partition', ['record-index-x-0000', 'record-index-y-0000']]);
+  assert.deepEqual(numbers(await (await next.append([{ ...row(4), name: 'x' }], setting)).read()), [2, 4]);
+});
