@@ -568,3 +568,33 @@ npx hudi-typescript read ./trips --columns id,fare --where "fare > 10" --limit 2
 `inspect` prints the schema, indexes, savepoints, and latest commits as JSON.
 `read` prints one JSON object per row, and takes `--as-of` and `--since`.
 
+## Speed
+
+Milliseconds for a table of 1,000,000 rows and 9 columns on a local disk, with
+4 cores at 2.3 GHz, Node.js 22, and hudi-rs 0.7 on the same machine and rows.
+Each number is the median of three runs:
+
+| | copy-on-write | hudi-rs | merge-on-read | hudi-rs |
+| --- | ---: | ---: | ---: | ---: |
+| Append all rows | 2,417 | 510 | 2,325 | 516 |
+| Read all rows as objects | 836 | 1,268 | 763 | 1,341 |
+| Read all rows as columns | 408 | 93 | 397 | 89 |
+| Read 2 of 9 columns | 62 | 13 | 50 | 14 |
+| Read 1 row in 1,000 by a filter | 58 | 11 | 50 | 10 |
+| Upsert 10% of the rows | 3,378 | 1,140 | 1,000 | 813 |
+| Read all rows as columns after it | 405 | 89 | 976 | 143 |
+| Delete 1% of the rows by key | 547 | 351 | 116 | 235 |
+| Compact after these upserts | | | 2,684 | 429 |
+
+This package takes and returns JavaScript objects, and hudi-rs takes Arrow
+batches, whose rows count as objects once they are Python dictionaries.
+`node parity/speed.mjs` repeats the measurement on your machine.
+
+Some choices make a table faster:
+
+- `merge-on-read` for many small updates, with `compact()` at a quiet time.
+- `columns` and `where` in each read, and `scanColumnar()` for calculations.
+- `partitionBy` for a column that most filters use, and `cluster({ by })` for
+  the next one.
+- `createIndex({ type: 'record' })` for upserts, deletes, and lookups by key in
+  tables with many files.
