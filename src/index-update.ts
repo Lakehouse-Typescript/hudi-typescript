@@ -59,6 +59,15 @@ export function withSchema(
   return definitions.with(columnStatsDefinition([...kept, ...added.filter((name) => !kept.includes(name))], version));
 }
 
+/**
+ * @internal Definitions that fit the table before and after a change of its columns, because a writer can die between the two. Columns
+ * that the table does not have are ignored.
+ */
+export function withEither(before: IndexDefinitions, after: IndexDefinitions): IndexDefinitions {
+  const [old, next] = [before.get(MetadataPartition.columnStats), after.get(MetadataPartition.columnStats)];
+  return old && next ? after.with({ ...next, sourceFields: [...new Set([...old.sourceFields, ...next.sourceFields])] }) : after;
+}
+
 /** @internal What a commit needs to know to bring the metadata table up to date. */
 export interface IndexUpdate {
   readonly instant: string;
@@ -122,8 +131,8 @@ export function removalChanges(
 }
 
 /** Without a file the partitions are named all the same, as Hudi does for each commit. */
-function fileRecords({ files, replaced }: Draft): Map<string, MetadataRecord> {
-  const sizes = new Map<string, Map<string, number>>(Array.from(replaced?.keys() ?? [], (partition) => [partition, new Map()]));
+function fileRecords({ files }: Draft): Map<string, MetadataRecord> {
+  const sizes = new Map<string, Map<string, number>>();
   for (const { stat } of files) {
     let own = sizes.get(stat.partitionPath);
     if (!own) {own = new Map(); sizes.set(stat.partitionPath, own);}

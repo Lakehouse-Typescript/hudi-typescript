@@ -4,6 +4,7 @@ import { cluster } from './clustering.js';
 import { compact } from './compaction.js';
 import { isCompactionDue, serviceMetadata } from './metadata-service.js';
 import type { ProgressOperation } from './progress.js';
+import { removeLitter } from './rollback.js';
 import { Settings } from './settings.js';
 import { enter } from './transaction.js';
 import type { Published } from './write-context.js';
@@ -41,5 +42,6 @@ export async function maintain({ context, timeline, metadata }: Published): Prom
   await attempt('archive', () => enter(context, async ({ storage, timeline: now, settings: current }) => {
     const served = metadata && (servesMetadata ? await serviceMetadata(storage, now, current, signal) : metadata);
     if (isFull(now, current)) {await archiveTable(storage, now, served, current, signal);}
+    await removeLitter(now, storage, current);
   }));
 }

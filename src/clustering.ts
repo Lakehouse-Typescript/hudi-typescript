@@ -22,8 +22,8 @@ import { sortRows } from './row-order.js';
 import type { RowLayout } from './row-order.js';
 import type { Row } from './schema-builder.js';
 import { fieldOf } from './schema.js';
-import { pendingPlans, runPlan, schedule, serviceContext } from './service.js';
-import type { Planning, ServiceOptions } from './service.js';
+import { pendingPlans, perform, schedule, serviceContext, takeOver } from './service.js';
+import type { Planning, PlanWork, ServiceOptions } from './service.js';
 import type { Settings } from './settings.js';
 import type { Snapshot } from './snapshot.js';
 import { entriesOf, isRecord } from './text.js';
@@ -239,13 +239,16 @@ async function checkUnchanged(now: Snapshot, plan: unknown, time: string, signal
 export async function cluster(context: WriteContext, options: ClusterOptions = {}): Promise<void> {
   const own = serviceContext(context, { ...clusterSettings(options), ...options });
   const { signal, onProgress } = own;
-  const run = (time: string): Promise<boolean> => runPlan(own, 'clustering', time, async (transaction, plan) => ({
-    draft: await carryOut(own, transaction, plan),
-    completion: { action: 'replacecommit', operation: 'CLUSTER', check: (now) => checkUnchanged(now, plan, time, signal) },
-  }), false);
+  const plan = (time: string): PlanWork => ({
+    keepsPlan: false,
+    work: async (transaction, details) => ({
+      draft: await carryOut(own, transaction, details),
+      completion: { action: 'replacecommit', operation: 'CLUSTER', check: (now) => checkUnchanged(now, details, time, signal) },
+    }),
+  });
   onProgress?.({ operation: 'cluster', phase: 'planning', filesProcessed: 0 });
   let earlier: readonly string[] = [];
-  const time = await schedule(own, 'clustering', async (planning) => {
+  const begun = await schedule(own, 'clustering', async (planning) => {
     const { snapshot, settings } = planning;
     if ((settings.get('hoodie.index.type') ?? '').toUpperCase() === 'BUCKET' || BucketIndex.made(await snapshot.slices({ signal }))) {
       throw new HudiError('INVALID_OPERATION', 'The files of a table with a bucket index cannot be clustered, because each one stands for a bucket');
@@ -253,6 +256,9 @@ export async function cluster(context: WriteContext, options: ClusterOptions = {
     earlier = pendingPlans(snapshot.timeline, 'clustering').map((instant) => instant.time);
     return planClustering(planning, options.partitions, signal);
   });
-  for (const plan of earlier) {await run(plan);}
-  if (time !== undefined) {await run(time);}
+  if (begun) {await perform(own, begun, plan(begun.instant));}
+  for (const time of earlier) {
+    const other = await takeOver(own, 'clustering', time);
+    if (other) {await perform(own, other, plan(time));}
+  }
 }

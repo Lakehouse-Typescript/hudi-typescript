@@ -224,7 +224,7 @@ export async function archiveTable(storage: WritableStorage, timeline: Timeline,
     if (!compaction) {return;}
     bounds.push(commits.find(({ time, completionTime = time }) => completionTime > compaction.time)?.time);
   }
-  const saved = timeline.of('savepoint').map(({ time }) => time);
+  const saved = timeline.of('savepoint', 'completed').map(({ time }) => time);
   const beyond = settings.flag('hoodie.archive.beyond.savepoint', false);
   if (!beyond) {bounds.push(saved[0]);}
   const before = bounds.filter((time) => time !== undefined).sort()[0];

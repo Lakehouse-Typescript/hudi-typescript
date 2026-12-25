@@ -9,7 +9,7 @@ import { HudiCommitConflictError, HudiError, UnsupportedHudiFeatureError } from 
 import { expressionChanges, expressionEntries, expressionIndexes } from './expression-index.js';
 import { Heartbeat } from './heartbeat.js';
 import { IndexDefinitions } from './index-definitions.js';
-import { checkIndexes, indexChanges, statisticsFields, withSchema } from './index-update.js';
+import { checkIndexes, indexChanges, statisticsFields, withEither, withSchema } from './index-update.js';
 import type { InstantAction, StoredInstant } from './instant.js';
 import { acquireLock } from './locks.js';
 import type { HudiLock } from './locks.js';
@@ -260,12 +260,9 @@ export async function publish(context: WriteContext, transaction: Transaction, d
       || name !== MetadataPartition.columnStats && !known.same(transaction.definitions, name);
     if (config.writtenMetadataPartitions.some(isNew)) {throw newIndex();}
     const { columns } = draft;
+    const definitions = metadata && columns ? withSchema(known, config, snapshot.schema, columns.schema, settings, columns.moved) : known;
     if (metadata) {
-      let definitions = known;
-      if (columns) {
-        definitions = withSchema(definitions, config, snapshot.schema, columns.schema, settings, columns.moved);
-        if (definitions.names.length > 0) {await definitions.save(storage, config);}
-      }
+      if (definitions !== known) {await withEither(known, definitions).save(storage, config);}
       const fields = statisticsFields(config, columns?.schema ?? now.schema, definitions, settings);
       const sourceOf = await sourcesOf(transaction, now);
       const collected = new Set(statisticsFields(config, snapshot.schema, transaction.definitions, transaction.settings).map(({ name }) => name));
@@ -298,6 +295,7 @@ export async function publish(context: WriteContext, transaction: Transaction, d
     const completion = nextInstant(config.zone, timeline.latestTime);
     await complete(new TimelineWriter(storage, config), instant, action, completion, encodeCommit(action, details));
     const after = timeline.with({ time: instant, action, state: 'completed', completionTime: completion, fileName: `${instant}_${completion}.${action}` });
+    if (definitions !== known) {await definitions.save(storage, config).catch(() => undefined);}
     context.onPublished?.({ context, timeline: after, metadata: metadata?.timeline });
   });
 }

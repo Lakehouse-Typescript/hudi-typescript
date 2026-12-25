@@ -8,7 +8,10 @@ export interface Marker {
   readonly kind: 'CREATE' | 'MERGE' | 'APPEND';
 }
 
-const folder = (instant: string): string => `.hoodie/.temp/${instant}`;
+/** @internal */
+export const MARKER_FOLDER = '.hoodie/.temp';
+
+const folder = (instant: string): string => `${MARKER_FOLDER}/${instant}`;
 
 /** @internal Lists a write's files before they exist, so that a failed write can be cleaned up. */
 export class Markers {
@@ -44,5 +47,5 @@ export async function readMarkers(storage: WritableStorage, instant: string): Pr
 
 /** @internal */
 export async function removeMarkers(storage: WritableStorage, instant: string): Promise<void> {
-  try {await removeFolder(storage, folder(instant));} catch {/* Leftover markers do no harm: cleaning takes them away. */}
+  try {await removeFolder(storage, folder(instant));} catch {/* Leftover markers do no harm: the upkeep takes them away. */}
 }

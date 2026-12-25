@@ -6,11 +6,19 @@ import { readIfExists } from './storage.js';
 import type { WritableStorage } from './storage.js';
 import { decodeUtf8, encodeUtf8 } from './text.js';
 
-const path = (instant: string): string => `.hoodie/.heartbeat/${instant}`;
+/** @internal */
+export const HEARTBEAT_FOLDER = '.hoodie/.heartbeat';
+
+const path = (instant: string): string => `${HEARTBEAT_FOLDER}/${instant}`;
 
 function timing(settings: Settings): { readonly interval: number; readonly expiry: number } {
   const interval = settings.number('hoodie.client.heartbeat.interval_in_ms', 60_000, 1000);
   return { interval, expiry: interval * settings.number('hoodie.client.heartbeat.tolerable.misses', 10, 1) };
+}
+
+/** @internal Whether something is so old that the writer it belongs to would have shown itself again. */
+export function isStale(modifiedAt: number | undefined, settings: Settings): boolean {
+  return modifiedAt !== undefined && Date.now() - modifiedAt > timing(settings).expiry;
 }
 
 /** @internal Tells other writers that a write is still going on. */
@@ -52,7 +60,7 @@ export class Heartbeat {
 export async function hasLiveWriter(storage: WritableStorage, time: string, settings: Settings): Promise<boolean | undefined> {
   const beat = await storage.stat(path(time));
   if (!beat) {return undefined;}
-  if (beat.modifiedAt !== undefined && Date.now() - beat.modifiedAt > timing(settings).expiry) {return false;}
+  if (isStale(beat.modifiedAt, settings)) {return false;}
   const contents = beat.size > 0 ? await readIfExists(storage, path(time)) : undefined;
   return contents === undefined || !isGone(decodeUtf8(contents));
 }
@@ -62,7 +70,7 @@ export async function isAbandoned(storage: WritableStorage, { time }: Pick<Store
   const isLive = await hasLiveWriter(storage, time, settings);
   if (isLive !== undefined) {return !isLive;}
   const started = parseInstantTime(time, settings.config.zone);
-  return !started || Date.now() - started.getTime() > timing(settings).expiry;
+  return !started || isStale(started.getTime(), settings);
 }
 
 /** @internal */

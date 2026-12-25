@@ -11,6 +11,7 @@ import { takeSettings } from './settings.js';
 import type { HudiSettings, Settings } from './settings.js';
 import { Snapshot } from './snapshot.js';
 import { TimelineWriter } from './timeline-write.js';
+import { loadTimeline } from './timeline.js';
 import type { Timeline } from './timeline.js';
 import { conclude, enter, publish, transactionOf } from './transaction.js';
 import type { Begun, Completion, Transaction } from './transaction.js';
@@ -37,16 +38,29 @@ export interface Planning {
   readonly definitions: IndexDefinitions;
 }
 
-/** @internal Puts a plan on the timeline. Returns its instant, or undefined when there is nothing to do. */
-export function schedule(context: WriteContext, action: PlannedAction, plan: (planning: Planning) => Promise<Uint8Array | undefined>): Promise<string | undefined> {
+/**
+ * @internal Puts a plan on the timeline as one that is being carried out, so that others can tell when its writer is gone. Undefined when
+ * there is nothing to do.
+ */
+export function schedule(context: WriteContext, action: PlannedAction, plan: (planning: Planning) => Promise<Uint8Array | undefined>): Promise<Begun | undefined> {
+  const { signal } = context;
   return enter(context, async ({ storage, timeline, settings }) => {
     const { config } = timeline;
-    const [snapshot, definitions] = await Promise.all([Snapshot.at(timeline, { signal: context.signal }), IndexDefinitions.load(storage, config, context.signal)]);
+    const [snapshot, definitions] = await Promise.all([Snapshot.at(timeline, { signal }), IndexDefinitions.load(storage, config, signal)]);
     const contents = await plan({ snapshot, settings, definitions });
     if (!contents) {return undefined;}
     const instant = nextInstant(config.zone, timeline.latestTime);
-    await new TimelineWriter(storage, config).request(instant, action, contents);
-    return instant;
+    const writer = new TimelineWriter(storage, config);
+    const heartbeat = await Heartbeat.start(storage, instant, settings);
+    try {
+      await writer.request(instant, action, contents);
+      await writer.start(instant, action);
+      return { storage, settings, instant, action, heartbeat, timeline: await loadTimeline(storage, config, signal) };
+    } catch (error) {
+      await writer.remove(instant, action).catch(() => undefined);
+      await heartbeat.stop();
+      throw error;
+    }
   });
 }
 
@@ -61,15 +75,27 @@ export interface PlanResult {
   readonly completion: Completion;
 }
 
-/**
- * @internal Carries out a plan. Does nothing when another writer is at it, or did it already. A plan that fails stays on the timeline
- * if `keepsPlan` is set.
- */
-export async function runPlan(
-  context: WriteContext, action: PlannedAction, time: string, work: (transaction: Transaction, plan: unknown) => Promise<PlanResult>, keepsPlan: boolean,
-): Promise<boolean> {
-  const { signal } = context;
-  const begun = await enter(context, async (opened): Promise<Begun | undefined> => {
+/** @internal How a plan is carried out. It stays on the timeline after a failure if `keepsPlan` is set. */
+export interface PlanWork {
+  readonly keepsPlan: boolean;
+  readonly work: (transaction: Transaction, plan: unknown) => Promise<PlanResult>;
+}
+
+/** @internal Carries out a plan that is under way. */
+export async function perform(context: WriteContext, begun: Begun, { keepsPlan, work }: PlanWork): Promise<void> {
+  const { timeline, instant: time, action } = begun;
+  const transaction = await transactionOf(begun, keepsPlan, context.signal);
+  await conclude(transaction, async () => {
+    const plan = await requestedDetails(timeline, { time, action, state: 'requested', fileName: '' }, context.signal);
+    const { draft, completion } = await work(transaction, plan);
+    await publish(context, transaction, draft, completion);
+    return true;
+  }, keepsPlan);
+}
+
+/** @internal Takes over a plan from an earlier time. Undefined when another writer is at it, or did it already. */
+export function takeOver(context: WriteContext, action: PlannedAction, time: string): Promise<Begun | undefined> {
+  return enter(context, async (opened) => {
     const { storage, timeline, settings } = opened;
     const pending = pendingPlans(timeline, action).find((instant) => instant.time === time);
     if (!pending) {return undefined;}
@@ -87,12 +113,4 @@ export async function runPlan(
     }
     return { ...opened, instant: time, action, heartbeat };
   });
-  if (!begun) {return false;}
-  const transaction = await transactionOf(begun, keepsPlan, signal);
-  return conclude(transaction, async () => {
-    const plan = await requestedDetails(begun.timeline, { time, action, state: 'requested', fileName: '' }, signal);
-    const { draft, completion } = await work(transaction, plan);
-    await publish(context, transaction, draft, completion);
-    return true;
-  }, keepsPlan);
 }

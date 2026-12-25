@@ -12,8 +12,8 @@ import { statisticsFields } from './index-update.js';
 import { mapParallel } from './parallel.js';
 import { partitionFolders } from './partition-names.js';
 import type { Row } from './schema-builder.js';
-import { pendingPlans, runPlan, schedule, serviceContext } from './service.js';
-import type { Planning, ServiceOptions } from './service.js';
+import { pendingPlans, perform, schedule, serviceContext, takeOver } from './service.js';
+import type { Planning, PlanWork, ServiceOptions } from './service.js';
 import type { Snapshot } from './snapshot.js';
 import { encodeInstantFile } from './timeline-write.js';
 import type { Timeline } from './timeline.js';
@@ -112,17 +112,23 @@ async function carryOut(context: WriteContext, transaction: Transaction, plan: u
 export async function compact(context: WriteContext, options: CompactOptions = {}): Promise<void> {
   const own = serviceContext(context, options);
   const { signal, onProgress } = own;
-  const run = (time: string): Promise<boolean> => runPlan(own, 'compaction', time, async (transaction, plan) => {
-    const { files, compacts } = await carryOut(own, transaction, plan);
-    return { draft: { files, compacts }, completion: { action: 'commit', operation: 'COMPACT', compacted: true, check: async () => undefined } };
-  }, true);
+  const plan: PlanWork = {
+    keepsPlan: true,
+    async work(transaction, details) {
+      const { files, compacts } = await carryOut(own, transaction, details);
+      return { draft: { files, compacts }, completion: { action: 'commit', operation: 'COMPACT', compacted: true, check: async () => undefined } };
+    },
+  };
   onProgress?.({ operation: 'compact', phase: 'planning', filesProcessed: 0 });
   let earlier: readonly string[] = [];
-  const time = await schedule(own, 'compaction', async (planning) => {
+  const begun = await schedule(own, 'compaction', async (planning) => {
     const { snapshot: { timeline } } = planning;
     earlier = pendingPlans(timeline, 'compaction').map((instant) => instant.time);
     return timeline.config.type === 'merge-on-read' ? planCompaction(planning, options.partitions, signal) : undefined;
   });
-  for (const plan of earlier) {await run(plan);}
-  if (time !== undefined) {await run(time);}
+  if (begun) {await perform(own, begun, plan);}
+  for (const time of earlier) {
+    const other = await takeOver(own, 'compaction', time);
+    if (other) {await perform(own, other, plan);}
+  }
 }

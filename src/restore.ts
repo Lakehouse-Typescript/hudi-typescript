@@ -71,7 +71,7 @@ async function planRestore(timeline: Timeline, wanted: string, signal: AbortSign
   if (target === undefined) {throw new HudiError('SNAPSHOT_UNAVAILABLE', `The active timeline has no commit at ${wanted}`);}
   const undone = timeline.writes.filter(({ time }) => time > target).sort(newestFirst);
   if (undone.length === 0) {return undefined;}
-  const saved = timeline.of('savepoint').find(({ time }) => time > target);
+  const saved = timeline.of('savepoint', 'completed').find(({ time }) => time > target);
   if (saved) {throw new HudiError('INVALID_OPERATION', `The table has a savepoint at ${saved.time}, after ${target}. Delete it first`);}
   const archive = await timeline.archived();
   if (archive.some(({ time, action }) => time > target && ['commit', 'deltacommit', 'replacecommit'].includes(action))) {
@@ -106,6 +106,8 @@ async function undo(timeline: Timeline, storage: WritableStorage, undone: readon
     await removeMarkers(storage, time);
     await removeHeartbeat(storage, time);
     for (const [planned, completed] of Object.entries(completedAction)) {if (completed === action) {await writer.remove(time, planned as InstantAction);}}
+    // Of a savepoint that somebody began, or began to delete.
+    if (timeline.of('savepoint').some((instant) => instant.time === time)) {await writer.withdraw(time, 'savepoint');}
     await writer.remove(time, action);
     const byGroup = new Map<string, RollbackRequest & { readonly files: string[] }>();
     for (const { partition, fileId, path } of own) {

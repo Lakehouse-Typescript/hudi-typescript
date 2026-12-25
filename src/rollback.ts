@@ -3,13 +3,14 @@ import { requestedDetails } from './commit-metadata.js';
 import { parseDataFile } from './file-names.js';
 import { fileUri, relativePath } from './file-uri.js';
 import { listDataFiles, listPartitions } from './file-view.js';
-import { isAbandoned, removeHeartbeat } from './heartbeat.js';
+import { HEARTBEAT_FOLDER, hasLiveWriter, isAbandoned, isStale, removeHeartbeat } from './heartbeat.js';
 import type { InstantAction, StoredInstant } from './instant.js';
 import { isAction } from './instant.js';
-import { readMarkers, removeMarkers } from './markers.js';
+import { MARKER_FOLDER, readMarkers, removeMarkers } from './markers.js';
 import { MetadataWriter } from './metadata-write.js';
 import { mapParallel } from './parallel.js';
 import type { Settings } from './settings.js';
+import { joinKey } from './storage.js';
 import type { WritableStorage } from './storage.js';
 import { isRecord } from './text.js';
 import { encodeInstantFile, TimelineWriter } from './timeline-write.js';
@@ -99,11 +100,20 @@ export async function removeWrites(timeline: TimelineWriter, { time, requests }:
   if (config.metadataPartitions.length > 0) {await new MetadataWriter(storage, config).undo(time, config.writtenMetadataPartitions);}
 }
 
+/** A process that is killed while it writes to a local disk leaves files that never got their name. */
+async function removeUnnamed(storage: WritableStorage, folders: Iterable<string>, settings: Settings): Promise<void> {
+  await mapParallel([...folders], 32, async (folder) => {
+    const files = (await storage.list(folder)).filter(({ name, modifiedAt }) => /^\.hudi-[0-9a-f-]{36}\.tmp$/u.test(name) && isStale(modifiedAt, settings));
+    for (const { name } of files) {await storage.remove(joinKey(folder, name));}
+  });
+}
+
 /** Carries out a rollback of a pending commit. Doing a part of it again does no harm. */
-async function runRollback(timeline: TimelineWriter, time: string, plan: RollbackPlan, after: string): Promise<void> {
+async function runRollback(timeline: TimelineWriter, time: string, plan: RollbackPlan, after: string, settings: Settings): Promise<void> {
   const { storage, config } = timeline;
   const startedAt = Date.now();
   await removeWrites(timeline, plan);
+  await removeUnnamed(storage, new Set(plan.requests.map(({ partition }) => partition)), settings);
   await timeline.remove(plan.time, plan.action);
   await timeline.complete(time, 'rollback', nextInstant(config.zone, after), encodeInstantFile('rollback', rollbackRecord(storage, time, startedAt, plan)));
   await removeMarkers(storage, plan.time);
@@ -141,20 +151,34 @@ export async function rollbackFailedWrites(timeline: Timeline, storage: Writable
     }
     targets.add(plan.time);
     // Completed commits are taken back by whoever asked for it.
-    if (!dataWrites.has(plan.action) || timeline.isCompleted(plan.time) && timeline.has(plan.time)) {continue;}
+    if (!dataWrites.has(plan.action) && plan.action !== 'clustering' || timeline.isCompleted(plan.time) && timeline.has(plan.time)) {continue;}
     if (!isInflight) {await writer.start(time, 'rollback');}
-    await runRollback(writer, time, plan, after);
+    await runRollback(writer, time, plan, after, settings);
     changed = true;
   }
   for (const instant of timeline.instants) {
     const { time, action, state } = instant;
-    if (state === 'completed' || !dataWrites.has(action) || targets.has(time) || !await isAbandoned(storage, instant, settings)) {continue;}
+    if (state === 'completed' || targets.has(time)) {continue;}
+    // A plan for clustering keeps others from changing its files, and may wait for its writer as long as none has shown itself.
+    const isGone = action === 'clustering' ? await hasLiveWriter(storage, time, settings) === false : dataWrites.has(action) && await isAbandoned(storage, instant, settings);
+    if (!isGone) {continue;}
     const plan = { time, action, requests: await writtenFiles(storage, instant) };
     after = nextInstant(timeline.config.zone, after);
     await requestRollback(writer, after, plan);
     await writer.start(after, 'rollback');
-    await runRollback(writer, after, plan, after);
+    await runRollback(writer, after, plan, after, settings);
     changed = true;
   }
   return changed;
+}
+
+/** @internal Removes what writers left that died before their commit began or right after it was done. Callers hold the table's lock. */
+export async function removeLitter(timeline: Timeline, storage: WritableStorage, settings: Settings): Promise<void> {
+  const pending = new Set(timeline.instants.filter(({ state }) => state !== 'completed').map(({ time }) => time));
+  const names = (await Promise.all([HEARTBEAT_FOLDER, MARKER_FOLDER].map((folder) => storage.list(folder)))).flat().map(({ name }) => name);
+  for (const time of new Set(names)) {
+    if (!/^\d{14,17}$/u.test(time) || pending.has(time) || !await isAbandoned(storage, { time }, settings)) {continue;}
+    await removeMarkers(storage, time);
+    await removeHeartbeat(storage, time);
+  }
 }
