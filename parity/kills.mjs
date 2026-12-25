@@ -10,6 +10,7 @@ import { createTable, MemoryStorage, openTable, s } from '../dist/index.js';
 import { processTag } from '../dist/process-tag.js';
 import { readTableConfig } from '../dist/table-config.js';
 import { loadTimeline } from '../dist/timeline.js';
+import { dice } from './dice.mjs';
 import { ask, stopEngines, work } from './engines.mjs';
 import { checkMetadata } from './metadata-check.mjs';
 
@@ -17,15 +18,6 @@ const { values: args } = parseArgs({ options: { from: { type: 'string', default:
 const schema = s.struct({ id: s.string(), city: s.string(), n: s.integer(), note: s.string().nullable(), ts: s.long() });
 const columns = [['id', 'string', false], ['city', 'string', false], ['n', 'int', false], ['note', 'string', true], ['ts', 'long', false]];
 const never = new Promise(() => {});
-
-function dice(seed) {
-  let state = seed * 7919 + 13;
-  const roll = (sides) => {
-    state = (state * 1_103_515_245 + 12_345) % 2_147_483_648;
-    return Math.floor(state / 65_536) % sides;
-  };
-  return { roll, pick: (list) => list[roll(list.length)] };
-}
 
 const text = (rows) => rows.map(({ id, city, n, note, ts }) => JSON.stringify([id, city, n, note ?? null, Number(ts)])).sort().join('\n');
 const without = (rows, id) => rows.split('\n').filter((row) => row && !row.startsWith(`["${id}"`)).join('\n');

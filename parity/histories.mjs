@@ -4,6 +4,7 @@
 import { mkdirSync, rmSync } from 'node:fs';
 import { parseArgs } from 'node:util';
 import { createTable, openTable, s } from '../dist/index.js';
+import { dice } from './dice.mjs';
 import { ask, stopEngines, work } from './engines.mjs';
 import { checkMetadata, hidesCommits } from './metadata-check.mjs';
 
@@ -13,18 +14,6 @@ const { values: args } = parseArgs({ options: {
 } });
 const schema = s.struct({ id: s.string(), city: s.string(), n: s.integer().nullable(), fare: s.double(), ts: s.long(), note: s.string().nullable() });
 const columns = [['id', 'string', false], ['city', 'string', false], ['n', 'int', true], ['fare', 'double', false], ['ts', 'long', false], ['note', 'string', true]];
-
-/** Numbers that are the same in every run. */
-function dice(seed) {
-  let state = seed * 2_654_435_761 >>> 0 || 1;
-  const roll = (sides) => {
-    state = (state ^ state << 13) >>> 0;
-    state ^= state >>> 17;
-    state = (state ^ state << 5) >>> 0;
-    return state % sides;
-  };
-  return { roll, pick: (list) => list[roll(list.length)] };
-}
 
 const text = (rows) => rows.map((row) => JSON.stringify([row.id, row.city, row.n ?? null, Number(row.fare), Number(row.ts), row.note ?? null])).sort();
 

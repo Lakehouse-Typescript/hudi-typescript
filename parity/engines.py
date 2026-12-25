@@ -50,8 +50,18 @@ def with_spark():
     def handle(request):
         if request['op'] == 'read':
             frame = spark.read.format('hudi').options(**request.get('options', {})).load(request['path'])
+            frame = frame.where(request['where']) if 'where' in request else frame
             names = [name for name in frame.columns if not name.startswith('_hoodie_')]
             return [json.loads(row[0]) for row in frame.select(to_json(struct(*names), {'ignoreNullFields': 'false'})).collect()]
+        if request['op'] == 'alter':
+            name = 'changed_' + os.path.basename(request['path'])
+            spark.sql(f'drop table if exists {name}')
+            spark.sql(f"create table {name} using hudi location '{request['path']}'")
+            for key, value in request['options'].items():
+                spark.sql(f'set {key}={value}')
+            spark.sql(f"alter table {name} {request['change']}")
+            spark.sql(f'drop table {name}')
+            return None
         ddl = ', '.join(f"{name} {kind}{'' if nullable else ' not null'}" for name, kind, nullable in request['columns'])
         rows = spark.sparkContext.parallelize([json.dumps(row) for row in request['rows']], 1)
         frame = spark.read.schema(ddl).json(rows).coalesce(1)
