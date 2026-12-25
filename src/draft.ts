@@ -31,6 +31,8 @@ export interface Draft {
   readonly files: readonly WrittenFile[];
   /** File groups that the commit takes out, by partition. */
   readonly replaced?: ReadonlyMap<string, readonly string[]> | undefined;
+  /** For compactions: the files of each file group that its new base file stands for. Others may have joined the group meanwhile. */
+  readonly compacts?: ReadonlyMap<string, ReadonlySet<string>> | undefined;
   /** Partitions whose every row the commit replaces, so that no one else can have added some meanwhile. */
   readonly overwrites?: ReadonlySet<string> | 'all' | undefined;
   readonly added?: readonly AddedKeys[] | undefined;

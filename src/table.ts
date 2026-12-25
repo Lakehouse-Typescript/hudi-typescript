@@ -1,3 +1,7 @@
+import { cluster } from './clustering.js';
+import type { ClusterOptions } from './clustering.js';
+import { compact } from './compaction.js';
+import type { CompactOptions } from './compaction.js';
 import { writeNewTable } from './create-table.js';
 import type { CreateTableOptions } from './create-table.js';
 import { FileStorage } from './fs-storage.js';
@@ -31,7 +35,7 @@ export class HudiTable<RowType extends object = Row, WriteRow extends object = R
   private with(state: TableState): HudiTable<RowType, WriteRow> {return new HudiTable(state);}
 
   /** Runs a write and returns the table as it is then. */
-  private async write(options: WriteOptions | undefined, run: (context: WriteContext) => Promise<string | undefined>): Promise<HudiTable<RowType, WriteRow>> {
+  private async write(options: { readonly signal?: AbortSignal } | undefined, run: (context: WriteContext) => Promise<unknown>): Promise<HudiTable<RowType, WriteRow>> {
     const { snapshot: { storage }, merge, given, lock } = this._state;
     await run({ storage, merge, given, lock });
     return this.latest({ signal: options?.signal });
@@ -65,6 +69,16 @@ export class HudiTable<RowType extends object = Row, WriteRow extends object = R
   /** Deletes all rows of some partitions, which are given as folder names such as `2025/01`, or as objects with the partition columns. */
   deletePartitions(partitions: Iterable<string | Partial<WriteRow>>, options?: WriteOptions): Promise<HudiTable<RowType, WriteRow>> {
     return this.write(options, (context) => deletePartitions(context, partitions, options));
+  }
+
+  /** Merges the log files of a merge-on-read table into new base files, which makes reads faster. */
+  compact(options?: CompactOptions<WriteRow>): Promise<HudiTable<RowType, WriteRow>> {
+    return this.write(options, (context) => compact(context, options as CompactOptions));
+  }
+
+  /** Joins small files into bigger ones, and sorts rows by columns that filters use. */
+  cluster(options?: ClusterOptions<WriteRow>): Promise<HudiTable<RowType, WriteRow>> {
+    return this.write(options, (context) => cluster(context, options as ClusterOptions));
   }
 
   /** The table as it is now, with the commits that others made since this object was opened. */

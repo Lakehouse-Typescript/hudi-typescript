@@ -119,11 +119,17 @@ async function partitionRecords({ draft, now, metadata, fields }: IndexUpdate): 
     const { partitionPath, fileId, prevBaseFile } = file.stat;
     const own = files.get(partitionPath);
     if (own) {own.push(file);} else {files.set(partitionPath, [file]);}
-    if (prevBaseFile !== undefined) {gone.add(groupKey(partitionPath, fileId)); shrunk.add(partitionPath);}
+    if (prevBaseFile !== undefined) {
+      if (!draft.compacts) {gone.add(groupKey(partitionPath, fileId));}
+      shrunk.add(partitionPath);
+    }
   }
   const slices = shrunk.size === 0 ? [] : (await now.slices({ groups: await allGroups(now, shrunk) })).filter(({ partition, fileId }) => !gone.has(groupKey(partition, fileId)));
   const left = new Map<string, { partition: string; name: string }[]>(Array.from(shrunk, (partition) => [partition, []]));
-  for (const slice of slices) {left.get(slice.partition)?.push(...filesOf(slice));}
+  for (const slice of slices) {
+    const compacted = draft.compacts?.get(groupKey(slice.partition, slice.fileId));
+    left.get(slice.partition)?.push(...filesOf(slice).filter(({ name }) => !compacted?.has(name)));
+  }
   const isExact = slices.length * fields.length <= exactLimit;
   const stats = isExact ? await metadata.columnStats([...left.values()].flat(), fields.map(({ name }) => name)) : undefined;
   const records = new Map<string, MetadataRecord>();

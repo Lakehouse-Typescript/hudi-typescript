@@ -44,8 +44,8 @@ function parsePlan(storage: WritableStorage, value: unknown): RollbackPlan | und
   };
 }
 
-/** The files that a pending commit may have written. */
-async function filesOf(storage: WritableStorage, { time, state }: StoredInstant): Promise<RollbackRequest[]> {
+/** @internal The files that a pending commit may have written. */
+export async function writtenFiles(storage: WritableStorage, { time, state }: StoredInstant): Promise<RollbackRequest[]> {
   // Nothing is written before the instant is in flight.
   if (state === 'requested') {return [];}
   const requests = new Map<string, RollbackRequest & { files: string[] }>();
@@ -149,7 +149,7 @@ export async function rollbackFailedWrites(timeline: Timeline, storage: Writable
   for (const instant of timeline.instants) {
     const { time, action, state } = instant;
     if (state === 'completed' || !dataWrites.has(action) || targets.has(time) || !await isAbandoned(storage, instant, settings)) {continue;}
-    const plan = { time, action, requests: await filesOf(storage, instant) };
+    const plan = { time, action, requests: await writtenFiles(storage, instant) };
     after = nextInstant(timeline.config.zone, after);
     await requestRollback(writer, after, plan);
     await writer.start(after, 'rollback');

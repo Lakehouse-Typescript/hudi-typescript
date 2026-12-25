@@ -82,9 +82,14 @@ export class TimelineWriter {
     return this.create(`${time}_${completionTime}.${action}`, contents);
   }
 
+  /** Makes a running instant one that has not begun. */
+  withdraw(time: string, action: InstantAction): Promise<void> {
+    return this.storage.remove(this.path(inflightName(time, action)));
+  }
+
   /** Takes a pending instant off the timeline. The requested file goes last, so an interrupted removal can go on. */
   async remove(time: string, action: InstantAction): Promise<void> {
-    await this.storage.remove(this.path(inflightName(time, action)));
+    await this.withdraw(time, action);
     await this.storage.remove(this.path(`${time}.${action}.requested`));
   }
 }

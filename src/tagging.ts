@@ -217,7 +217,7 @@ export class RowFinder {
       if (known === undefined) {map.set(key, row);} else if (typeof known === 'number') {map.set(key, [known, row]);} else {known.push(row);}
     }
     const all = await this.slicesOf(rows, partitions, among);
-    if (all.length > 0 && !this.settings.get('hoodie.index.type') && all.every(({ fileId }) => /^0000\d{4}-/u.test(fileId))) {
+    if (!this.settings.get('hoodie.index.type') && BucketIndex.made(all)) {
       throw invalid('The names of the file groups are those of a bucket index. Set hoodie.index.type=BUCKET and hoodie.bucket.index.num.buckets to what the table was written with');
     }
     const slices = await this.withinRange(all, maps, partitions !== undefined);

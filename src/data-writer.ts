@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import type { BaseFileBuilder, BaseFileContents, BaseFileFormat } from './base-file-write.js';
+import type { BaseFileBuilder, BaseFileContents, BaseFileFormat, RowMeta } from './base-file-write.js';
 import { summarizeColumn } from './column-stats.js';
 import type { WriteStat } from './commit-metadata.js';
 import type { AddedKeys, WrittenFile } from './draft.js';
@@ -231,7 +231,7 @@ export class GroupWriter {
         for (const [row, values] of replaced) {copy[row] = (values as unknown[])[slot];}
         return copy;
       });
-      own.append(metaWidth > 0 ? { keys, commitTimes: kept[commitTime] as ColumnVector, seqnos: kept[seqno] as ColumnVector } : { keys }, kept.slice(metaWidth), rows);
+      own.append(this.metaOf(kept, keys), kept.slice(metaWidth), rows);
     }
     const insert = (batch: WriteBatch, rows: readonly number[]): void => {
       if (rows.length === 0) {return;}
@@ -257,6 +257,33 @@ export class GroupWriter {
         ...(cdcStats && { cdcStats }),
       }),
     };
+  }
+
+  /** Writes the rows of a slice, log files included, into a new base file. The rows keep the commits that wrote them. */
+  async compact(slice: FileSlice): Promise<WrittenFile> {
+    const { format, transaction, stored, metaWidth } = this;
+    const { partition, fileId, base, logs } = slice;
+    const token = transaction.nextToken();
+    let builder: BaseFileBuilder | undefined;
+    const start = (columns: readonly ColumnVector[], rows: number): BaseFileBuilder => builder ??= format.create(partition, fileId, transaction.instant, token, { columns, rows });
+    for await (const { rows, columns, keys } of this.read(slice)) {
+      transaction.signal?.throwIfAborted();
+      const data = columns.slice(metaWidth);
+      start(data, rows).append(this.metaOf(columns, keys), data, rows);
+    }
+    const contents = start(stored.slice(metaWidth).map(() => []), 0).finish();
+    await transaction.writeFile(partition, contents.name, 'MERGE', contents.bytes);
+    return baseFile(partition, fileId, contents, {
+      prevCommit: slice.instant, prevBaseFile: base?.name ?? '', totalLogFilesCompacted: logs.length, totalLogSizeCompacted: logs.reduce((sum, { size }) => sum + size, 0),
+    });
+  }
+
+  /** The meta columns of stored rows, for a file that keeps them. */
+  metaOf(columns: readonly ColumnVector[], keys: ColumnVector): RowMeta {
+    const { stored } = this;
+    if (this.metaWidth === 0) {return { keys };}
+    const column = (name: string): ColumnVector => columns[stored.findIndex((field) => field.name === name)] as ColumnVector;
+    return { keys, commitTimes: column(COMMIT_TIME_FIELD), seqnos: column(COMMIT_SEQNO_FIELD) };
   }
 
   private async writeChanges(partition: string, fileId: string, token: string, changes: ChangeLog): Promise<ReadonlyMap<string, number> | undefined> {
@@ -317,6 +344,46 @@ export class GroupWriter {
         baseFile: base?.name ?? '', logFiles: [...logs.filter(({ cdc }) => !cdc).map((log) => log.name), name],
       },
     };
+  }
+}
+
+/** @internal Writes rows of file groups into new ones. The rows keep the commits that wrote them. */
+export class MovedRows {
+  readonly files: WrittenFile[] = [];
+  readonly added: AddedKeys[] = [];
+  private open: OpenFile | undefined;
+
+  /** `keepsKeys` fills `added`. */
+  constructor(
+    private readonly transaction: Transaction, private readonly format: BaseFileFormat, private readonly groups: GroupWriter, private readonly partition: string,
+    private readonly keepsKeys: boolean,
+  ) {}
+
+  async add({ rows, columns, keys }: StoredBatch): Promise<void> {
+    const { transaction, format, groups, partition } = this;
+    transaction.signal?.throwIfAborted();
+    if (rows === 0) {return;}
+    const data = columns.slice(groups.metaWidth);
+    if (!this.open) {
+      const token = transaction.nextToken();
+      const fileId = `${randomUUID()}-0`;
+      this.open = { partition, fileId, token, keys: [], builder: format.create(partition, fileId, transaction.instant, token, { columns: data, rows }) };
+    }
+    const { builder, keys: own } = this.open;
+    builder.append(groups.metaOf(columns, keys), data, rows);
+    if (this.keepsKeys) {for (let row = 0; row < rows; row++) {own.push(keys[row] as string);}}
+    if (builder.size >= format.maxBytes) {await this.finish();}
+  }
+
+  async finish(): Promise<void> {
+    const { open, partition } = this;
+    if (!open) {return;}
+    this.open = undefined;
+    const { fileId, builder, keys } = open;
+    const contents = builder.finish();
+    await this.transaction.writeFile(partition, contents.name, 'CREATE', contents.bytes);
+    this.files.push(baseFile(partition, fileId, contents, { numInserts: contents.rows }));
+    if (this.keepsKeys) {this.added.push({ partition, fileId, keys });}
   }
 }
 

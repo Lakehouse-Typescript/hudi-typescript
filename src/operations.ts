@@ -4,6 +4,7 @@ import type { FileSlice } from './file-view.js';
 import { keyGenerator } from './key-generator.js';
 import { mapParallel } from './parallel.js';
 import type { ColumnVector } from './parquet-read.js';
+import { partitionFolders } from './partition-names.js';
 import { Condition } from './predicate.js';
 import type { RowFilter } from './predicate.js';
 import type { ProgressCallback } from './progress.js';
@@ -476,20 +477,8 @@ export async function overwrite<RowType extends object>(context: WriteContext, r
 /** @internal */
 export async function deletePartitions(context: WriteContext, partitions: Iterable<string | object>, options: WriteOptions = {}): Promise<string | undefined> {
   const wanted = typeof partitions === 'string' ? [partitions] : [...partitions];
-  return write(context, options, (config) => {
-    if (config.partitionSpec.length === 0) {throw new HudiError('INVALID_OPERATION', 'The table has no partitions');}
-    return { action: 'replacecommit', operation: 'DELETE_PARTITION', plan: replacePlan };
-  }, async ({ writer, transaction }) => {
-    const { snapshot: { schema }, config } = transaction;
-    const names = [...new Set(config.partitionSpec.map(({ name }) => fieldOf(schema, name) ? name : name.split('.')[0] as string))];
-    const fields = names.flatMap((name) => fieldOf(schema, name) ?? []);
-    const read = rowReader(fields);
-    const paths = new Set(wanted.map((item) => {
-      if (typeof item === 'string') {return item.replace(/^\/+|\/+$/gu, '');}
-      if (!isRecord(item) || names.some((name) => !(name in item))) {throw invalid(`A partition is a folder name, or an object with ${names.join(', ')}`);}
-      const values = read(item);
-      return writer.generator.partition(schema.fields.map((field) => [values[fields.indexOf(field)] ?? null]), 0);
-    }));
+  return write(context, options, () => ({ action: 'replacecommit', operation: 'DELETE_PARTITION', plan: replacePlan }), async ({ writer, transaction }) => {
+    const paths = partitionFolders(transaction.settings, transaction.snapshot.schema, wanted);
     const slices = await slicesOf(transaction, paths);
     writer.checkReplaceable(slices);
     await writer.removeKeys(slices);

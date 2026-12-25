@@ -93,13 +93,17 @@ export class Transaction {
     await storage.replace(path, contents, signal);
   }
 
-  /** Takes back everything, as if the write had never begun. Whatever it cannot take back is left to the next writer. */
-  async abort(): Promise<void> {
+  /**
+   * Takes back everything, as if the write had never begun. Whatever it cannot take back is left to the next writer. With `keepsPlan`
+   * the instant stays on the timeline as one that has not begun.
+   */
+  async abort(keepsPlan = false): Promise<void> {
     const { storage, config, instant, action, created } = this;
     try {
       await mapParallel(created, 32, async (path) => storage.remove(path));
       if (config.metadataPartitions.length > 0) {await new MetadataWriter(storage, config).undo(instant, config.metadataPartitions);}
-      await new TimelineWriter(storage, config).remove(instant, action);
+      const timeline = new TimelineWriter(storage, config);
+      await (keepsPlan ? timeline.withdraw(instant, action) : timeline.remove(instant, action));
       await removeMarkers(storage, instant);
     } catch {/* The next writer rolls the instant back. */}
     await this.heartbeat.stop();
@@ -115,20 +119,52 @@ export interface TransactionStart {
   readonly plan?: Uint8Array | undefined;
 }
 
-/** Puts a new instant on the timeline, after cleaning up behind writers that are gone. */
-async function begin(context: WriteContext, startOf: (config: TableConfig) => TransactionStart): Promise<Transaction & { readonly operation: string }> {
+/** @internal The table under its lock. */
+export interface Opened {
+  readonly storage: WritableStorage;
+  readonly timeline: Timeline;
+  readonly settings: Settings;
+}
+
+/** @internal Does something under the table's lock, after cleaning up behind writers that are gone. */
+export async function enter<Result>(context: WriteContext, task: (opened: Opened) => Promise<Result>): Promise<Result> {
   const { signal, given } = context;
   const storage = requireWritable(context.storage);
   const known = await readTableConfig(storage, signal);
   if (!known) {throw noTable(storage.location);}
   checkWritable(known, storage.location);
-  const { transaction, timeline } = await withLock(context, new Settings(known, given), async () => {
-    const opened = await openForWrite(storage, given, signal);
-    const { settings } = opened;
-    let { timeline } = opened;
-    if (await rollbackFailedWrites(timeline, storage, settings, signal)) {timeline = await loadTimeline(storage, timeline.config, signal);}
+  return withLock(context, new Settings(known, given), async () => {
+    const { timeline, settings } = await openForWrite(storage, given, signal);
+    const isChanged = await rollbackFailedWrites(timeline, storage, settings, signal);
+    return task({ storage, settings, timeline: isChanged ? await loadTimeline(storage, timeline.config, signal) : timeline });
+  });
+}
+
+/** @internal An instant that is on the timeline as a running one. */
+export interface Begun extends Opened {
+  readonly instant: string;
+  readonly action: InstantAction;
+  readonly heartbeat: Heartbeat;
+}
+
+/** @internal */
+export async function transactionOf({ storage, timeline, settings, instant, action, heartbeat }: Begun, keepsPlan: boolean, signal: AbortSignal | undefined): Promise<Transaction> {
+  try {
+    const [snapshot, definitions] = await Promise.all([Snapshot.at(timeline, { signal }), IndexDefinitions.load(storage, timeline.config, signal)]);
+    return new Transaction(storage, snapshot, settings, definitions, instant, action, heartbeat, signal);
+  } catch (error) {
+    await new Transaction(storage, undefined as never, settings, undefined as never, instant, action, heartbeat, signal).abort(keepsPlan);
+    throw error;
+  }
+}
+
+/** Puts a new instant on the timeline. */
+async function begin(context: WriteContext, startOf: (config: TableConfig) => TransactionStart): Promise<{ transaction: Transaction; start: TransactionStart }> {
+  const begun = await enter(context, async (opened) => {
+    const { storage, timeline, settings } = opened;
     const { config } = timeline;
-    const { action, operation, plan } = startOf(config);
+    const start = startOf(config);
+    const { action, operation, plan } = start;
     const instant = nextInstant(config.zone, timeline.latestTime);
     const writer = new TimelineWriter(storage, config);
     const heartbeat = await Heartbeat.start(storage, instant, settings);
@@ -140,16 +176,9 @@ async function begin(context: WriteContext, startOf: (config: TableConfig) => Tr
       await heartbeat.stop();
       throw error;
     }
-    return { timeline, transaction: { settings, instant, action, operation, heartbeat } };
+    return { ...opened, instant, action, heartbeat, start };
   });
-  const { settings, instant, action, operation, heartbeat } = transaction;
-  try {
-    const [snapshot, definitions] = await Promise.all([Snapshot.at(timeline, { signal }), IndexDefinitions.load(storage, timeline.config, signal)]);
-    return Object.assign(new Transaction(storage, snapshot, settings, definitions, instant, action, heartbeat, signal), { operation });
-  } catch (error) {
-    await new Transaction(storage, undefined as never, settings, undefined as never, instant, action, heartbeat, signal).abort();
-    throw error;
-  }
+  return { transaction: await transactionOf(begun, false, context.signal), start: begun.start };
 }
 
 function byPartition(files: Draft['files']): Map<string, WriteStat[]> {
@@ -166,9 +195,19 @@ export function schemaText(config: TableConfig, schema: HudiStruct): string {
   return printAvroSchema(schema, schema.name ?? schemaName(config));
 }
 
-/** Makes a write visible, if it still fits the table. */
-async function finish(context: WriteContext, transaction: Transaction & { readonly operation: string }, draft: Draft): Promise<void> {
-  const { storage, snapshot, instant, action, operation, heartbeat, signal } = transaction;
+/** @internal How a pending instant becomes a commit. */
+export interface Completion {
+  /** What the completed instant is called. */
+  readonly action: TransactionStart['action'];
+  readonly operation: string;
+  readonly compacted?: boolean | undefined;
+  /** Whether what was written still fits the table, as it is under the lock. */
+  readonly check: (now: Snapshot) => Promise<void>;
+}
+
+/** @internal Makes what a transaction wrote visible, if it still fits the table. */
+export async function publish(context: WriteContext, transaction: Transaction, draft: Draft, { action, operation, compacted = false, check }: Completion): Promise<void> {
+  const { storage, snapshot, instant, heartbeat, signal } = transaction;
   await withLock(context, transaction.settings, async (lock) => {
     signal?.throwIfAborted();
     const { timeline, settings } = await openForWrite(storage, context.given, signal);
@@ -179,7 +218,7 @@ async function finish(context: WriteContext, transaction: Transaction & { readon
       throw new HudiCommitConflictError(`Another writer took commit ${instant} for a failed one and rolled it back`);
     }
     const [now, metadata] = await Promise.all([Snapshot.at(timeline, { metadata: false, signal }), MetadataTable.open(timeline, signal)]);
-    await checkConflicts(snapshot, now, draft, instant, signal);
+    await check(now);
     const schema = draft.schema ?? snapshot.schema;
     if (metadata) {
       let definitions = await IndexDefinitions.load(storage, config, signal);
@@ -193,14 +232,14 @@ async function finish(context: WriteContext, transaction: Transaction & { readon
     }
     const versions = snapshot.versions?.current;
     const details: CommitMetadata = {
-      stats: byPartition(draft.files), replaced: draft.replaced ?? new Map(), operation, compacted: false,
+      stats: byPartition(draft.files), replaced: draft.replaced ?? new Map(), operation, compacted,
       extra: new Map([
         [SCHEMA_KEY, schemaText(config, schema)], ...(versions ? [[EVOLVED_SCHEMA_KEY, printEvolvedSchema(versions)] as const] : []), ...draft.extra ?? [],
       ]),
     };
     if (!lock.isHeld()) {throw new HudiError('LOCK_TIMEOUT', `The lock of ${storage.location} was lost before commit ${instant} could complete`);}
     const completion = nextInstant(config.zone, timeline.latestTime);
-    await complete(new TimelineWriter(storage, config), instant, action, completion, encodeCommit(action as TransactionStart['action'], details));
+    await complete(new TimelineWriter(storage, config), instant, action, completion, encodeCommit(action, details));
   });
 }
 
@@ -222,6 +261,23 @@ class UnknownOutcomeError extends HudiError<'IO_FAILURE'> {
   }
 }
 
+/** @internal Runs a transaction to its end. `run` says whether it published anything, and what it wrote goes away if not. */
+export async function conclude(transaction: Transaction, run: () => Promise<boolean>, keepsPlan = false): Promise<boolean> {
+  const { heartbeat, storage, instant } = transaction;
+  try {
+    if (!await run()) {
+      await transaction.abort(keepsPlan);
+      return false;
+    }
+  } catch (error) {
+    if (error instanceof UnknownOutcomeError) {await heartbeat.stop();} else {await transaction.abort(keepsPlan);}
+    throw error;
+  }
+  await heartbeat.stop();
+  await removeMarkers(storage, instant);
+  return true;
+}
+
 /** How often a write runs again after a conflict. */
 const retries = 'hoodie.write.num.retries.on.conflict.failures';
 
@@ -234,23 +290,19 @@ export async function transact(
   canRepeat: () => boolean = () => true,
 ): Promise<string | undefined> {
   for (let attempt = 1; ; attempt++) {
-    const transaction = await begin(context, startOf);
+    const { transaction, start: { action, operation } } = await begin(context, startOf);
+    const { snapshot, instant, signal, settings } = transaction;
     try {
-      const draft = await work(transaction);
-      if (!draft) {
-        await transaction.abort();
-        return undefined;
-      }
-      await finish(context, transaction, draft);
-      await transaction.heartbeat.stop();
-      await removeMarkers(transaction.storage, transaction.instant);
-      return transaction.instant;
+      const isDone = await conclude(transaction, async () => {
+        const draft = await work(transaction);
+        if (draft) {await publish(context, transaction, draft, { action, operation, check: (now) => checkConflicts(snapshot, now, draft, instant, signal) });}
+        return draft !== undefined;
+      });
+      return isDone ? instant : undefined;
     } catch (error) {
-      if (error instanceof UnknownOutcomeError) {await transaction.heartbeat.stop(); throw error;}
-      await transaction.abort();
-      if (!(error instanceof HudiCommitConflictError) || !canRepeat() || attempt > transaction.settings.number(retries, 9)) {throw error;}
+      if (!(error instanceof HudiCommitConflictError) || !canRepeat() || attempt > settings.number(retries, 9)) {throw error;}
       // Writers that got in each other's way come back at different times.
-      await sleep(Math.random() * Math.min(5000, 50 * 2 ** attempt), context.signal);
+      await sleep(Math.random() * Math.min(5000, 50 * 2 ** attempt), signal);
     }
   }
 }

@@ -48,17 +48,21 @@ export class Heartbeat {
   }
 }
 
+/** @internal Whether a writer works on an instant. Undefined if none ever left a sign. */
+export async function hasLiveWriter(storage: WritableStorage, time: string, settings: Settings): Promise<boolean | undefined> {
+  const beat = await storage.stat(path(time));
+  if (!beat) {return undefined;}
+  if (beat.modifiedAt !== undefined && Date.now() - beat.modifiedAt > timing(settings).expiry) {return false;}
+  const contents = beat.size > 0 ? await readIfExists(storage, path(time)) : undefined;
+  return contents === undefined || !isGone(decodeUtf8(contents));
+}
+
 /** @internal Whether the writer of a pending instant is gone. One without a heartbeat gets as much time as a silent one. */
 export async function isAbandoned(storage: WritableStorage, { time }: Pick<StoredInstant, 'time'>, settings: Settings): Promise<boolean> {
-  const { expiry } = timing(settings);
-  const beat = await storage.stat(path(time));
-  if (!beat) {
-    const started = parseInstantTime(time, settings.config.zone);
-    return !started || Date.now() - started.getTime() > expiry;
-  }
-  if (beat.modifiedAt !== undefined && Date.now() - beat.modifiedAt > expiry) {return true;}
-  const contents = beat.size > 0 ? await readIfExists(storage, path(time)) : undefined;
-  return contents !== undefined && isGone(decodeUtf8(contents));
+  const isLive = await hasLiveWriter(storage, time, settings);
+  if (isLive !== undefined) {return !isLive;}
+  const started = parseInstantTime(time, settings.config.zone);
+  return !started || Date.now() - started.getTime() > timing(settings).expiry;
 }
 
 /** @internal */

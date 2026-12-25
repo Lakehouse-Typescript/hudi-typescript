@@ -59,6 +59,11 @@ export class BucketIndex {
     return /^\d{8}-/u.test(fileId) ? Number(fileId.slice(0, 8)) : undefined;
   }
 
+  /** Whether all file groups have the names that a bucket index gives them. */
+  static made(groups: readonly { readonly fileId: string }[]): boolean {
+    return groups.length > 0 && groups.every(({ fileId }) => /^0000\d{4}-/u.test(fileId));
+  }
+
   static prefix(bucket: number): string {
     return String(bucket).padStart(8, '0');
   }
