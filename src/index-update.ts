@@ -1,12 +1,13 @@
-import { columnsToIndex, columnStatsDefinition, droppedStats, fromColumnStats, indexedFields, joinSummaries, toColumnStats } from './column-stats.js';
+import { changedSummary, unknownSummary } from './column-range.js';
+import { columnsToIndex, columnStatsDefinition, droppedStats, fromColumnStats, indexedFields, isComparable, joinSummaries, toColumnStats } from './column-stats.js';
 import type { StatsVersion } from './column-stats.js';
 import { statFileName } from './conflicts.js';
 import { statsVersion } from './create-table.js';
-import type { Draft, WrittenFile } from './draft.js';
+import type { Draft, MovedColumn, WrittenFile } from './draft.js';
 import { UnsupportedHudiFeatureError } from './errors.js';
 import { parseDataFile } from './file-names.js';
-import type { FileSlice } from './file-view.js';
-import { groupKey } from './file-view.js';
+import type { BaseFile, LogFile } from './file-names.js';
+import { filesOf, groupKey } from './file-view.js';
 import type { IndexDefinitions } from './index-definitions.js';
 import type { ColumnStats, MetadataRecord } from './metadata-record.js';
 import { bloomFilterKey, columnStatsKey, instantMillis, MetadataKind, partitionName, partitionStatsKey } from './metadata-record.js';
@@ -15,6 +16,7 @@ import type { MetadataTable } from './metadata-table.js';
 import { fileListRecords } from './metadata-write.js';
 import type { IndexChanges } from './metadata-write.js';
 import type { ColumnSummary } from './parquet-write.js';
+import { fieldOf, sameType } from './schema.js';
 import type { HudiField, HudiStruct } from './schema.js';
 import type { Settings } from './settings.js';
 import type { Snapshot } from './snapshot.js';
@@ -42,14 +44,17 @@ export function statisticsFields(config: TableConfig, schema: HudiStruct, defini
   return indexedFields(schema, names, version);
 }
 
-/** @internal The definitions with the statistics columns that a table gains or loses with a new schema. */
-export function withSchema(definitions: IndexDefinitions, config: TableConfig, before: HudiStruct, schema: HudiStruct, settings: Settings): IndexDefinitions {
+/** @internal The definitions with the statistics columns that a table gains, loses or renames with a new schema. */
+export function withSchema(
+  definitions: IndexDefinitions, config: TableConfig, before: HudiStruct, schema: HudiStruct, settings: Settings, moved: readonly MovedColumn[] = [],
+): IndexDefinitions {
   const definition = definitions.get(MetadataPartition.columnStats);
   if (!definition) {return definitions;}
   const version = statsVersion(config);
   const isOld = new Set(before.fields.map(({ name }) => name));
   const added = columnsToIndex(schema, false, version, settings.get).filter((name) => !isOld.has(name));
-  const kept = indexedFields(schema, definition.sourceFields, version).map(({ name }) => name);
+  const renamed = new Map(moved.flatMap(({ field, source }) => source ? [[source.name, field.name] as const] : []));
+  const kept = indexedFields(schema, definition.sourceFields.map((name) => renamed.get(name) ?? name), version).map(({ name }) => name);
   return definitions.with(columnStatsDefinition([...kept, ...added.filter((name) => !kept.includes(name))], version));
 }
 
@@ -62,6 +67,8 @@ export interface IndexUpdate {
   readonly metadata: MetadataTable;
   /** The columns that statistics are kept of. */
   readonly fields: readonly HudiField[];
+  /** What such a column was when the writer began, if others changed columns since. Undefined for one that is new. */
+  readonly sourceOf: (field: HudiField) => HudiField | undefined;
   readonly definitions: IndexDefinitions;
 }
 
@@ -72,13 +79,15 @@ export async function splitsRecordIndex(definitions: IndexDefinitions, metadata:
 
 /** @internal The rows that a commit adds to the metadata table. */
 export async function indexChanges(update: IndexUpdate): Promise<IndexChanges[]> {
-  const { now: { config }, draft, metadata } = update;
+  const { now, draft, metadata } = update;
+  const { config } = now;
   const changes: IndexChanges[] = [{ partition: MetadataPartition.files, records: fileRecords(draft) }];
   if (metadata.has(MetadataPartition.columnStats)) {changes.push({ partition: MetadataPartition.columnStats, records: columnRecords(update) });}
   if (metadata.has(MetadataPartition.partitionStats)) {
     const source: PartitionSource = {
-      fields: update.fields, version: statsVersion(config), summaryOf: rowsOf, keyOf: partitionStatsKey,
-      storedStats: (files, columns) => metadata.columnStats(files, columns),
+      fields: update.fields, version: statsVersion(config), summaryOf: (file, field) => summaryOf(file, field, update.sourceOf(field)), keyOf: partitionStatsKey,
+      storedStats: (files, columns) => now.statistics(metadata, files, columns),
+      former: hasChangedTypes(now, update.fields) ? (partitions, columns) => metadata.partitionStats(partitions, columns) : undefined,
     };
     changes.push({ partition: MetadataPartition.partitionStats, records: await partitionRecords(update, source) });
   }
@@ -123,18 +132,31 @@ function fileRecords({ files, replaced }: Draft): Map<string, MetadataRecord> {
   return fileListRecords(sizes);
 }
 
-const rowsOf = ({ columns, stat }: WrittenFile, { name }: HudiField): ColumnSummary | undefined =>
-  // A log file that only takes rows away has no values.
-  columns.get(name) ?? (stat.logFiles ? undefined : { min: undefined, max: undefined, values: 0, nulls: 0, bytes: 0, uncompressedBytes: 0 });
+/** Whether a column may have had another type before. */
+function hasChangedTypes({ config, versions }: Snapshot, fields: readonly HudiField[]): boolean {
+  const { createSchema } = config;
+  return versions !== undefined || !createSchema || fields.some(({ name, type }) => {
+    const first = fieldOf(createSchema, name);
+    return first !== undefined && !sameType(first.type, type);
+  });
+}
 
-function columnRecords({ draft, fields, now }: IndexUpdate): Map<string, MetadataRecord> {
+function summaryOf({ columns, stat }: WrittenFile, { type }: HudiField, source: HudiField | undefined): ColumnSummary | undefined {
+  if (!source) {return undefined;}
+  const own = columns.get(source.name);
+  if (own) {return changedSummary(own, source.type, type);}
+  // A log file that only takes rows away has no values.
+  return stat.logFiles ? undefined : { min: undefined, max: undefined, values: 0, nulls: 0, bytes: 0, uncompressedBytes: 0 };
+}
+
+function columnRecords({ draft, fields, now, sourceOf }: IndexUpdate): Map<string, MetadataRecord> {
   const version = statsVersion(now.config);
   const records = new Map<string, MetadataRecord>();
   for (const file of draft.files) {
     const { partitionPath } = file.stat;
     const name = statFileName(file.stat);
     for (const field of fields) {
-      const summary = rowsOf(file, field);
+      const summary = summaryOf(file, field, sourceOf(field));
       if (summary) {records.set(columnStatsKey(partitionPath, name, field.name), { kind: MetadataKind.columnStats, stats: toColumnStats(name, field, summary, version) });}
     }
   }
@@ -151,13 +173,15 @@ export interface PartitionSource {
   /** What a new file has in a column. Undefined for one without values. */
   readonly summaryOf: (file: WrittenFile, field: HudiField) => ColumnSummary | undefined;
   /** What older files have. */
-  readonly storedStats: MetadataTable['columnStats'];
+  readonly storedStats: (files: readonly (BaseFile | LogFile)[], columns: readonly string[]) => ReturnType<MetadataTable['columnStats']>;
+  /** What the table says about partitions before the commit, where a column may have had another type. */
+  readonly former?: ((partitions: readonly string[], columns: readonly string[]) => ReturnType<MetadataTable['partitionStats']>) | undefined;
   readonly keyOf: (partition: string, column: string) => string;
 }
 
 /** @internal The statistics of the partitions that a commit changes. */
 export async function partitionRecords(
-  { draft, now }: Pick<IndexUpdate, 'draft' | 'now'>, { fields, version, summaryOf, storedStats, keyOf }: PartitionSource,
+  { draft, now }: Pick<IndexUpdate, 'draft' | 'now'>, { fields, version, summaryOf, storedStats, former, keyOf }: PartitionSource,
 ): Promise<Map<string, MetadataRecord>> {
   const files = new Map<string, WrittenFile[]>(Array.from(draft.replaced?.keys() ?? [], (partition) => [partition, []]));
   const gone = new Set([...draft.replaced ?? []].flatMap(([partition, ids]) => ids.map((id) => groupKey(partition, id))));
@@ -171,8 +195,17 @@ export async function partitionRecords(
       shrunk.add(partitionPath);
     }
   }
+  // Readers put records of a partition together, which takes bounds of one type.
+  const replaced = new Set<string>();
+  const stored = await former?.([...files.keys()], fields.map(({ name }) => name));
+  for (const [partition, columns] of stored ?? []) {
+    for (const field of fields) {
+      const own = columns.get(field.name);
+      if (own && !isComparable(field, own, version)) {shrunk.add(partition); replaced.add(keyOf(partition, field.name));}
+    }
+  }
   const slices = shrunk.size === 0 ? [] : (await now.slices({ groups: await allGroups(now, shrunk) })).filter(({ partition, fileId }) => !gone.has(groupKey(partition, fileId)));
-  const left = new Map<string, { partition: string; name: string }[]>(Array.from(shrunk, (partition) => [partition, []]));
+  const left = new Map<string, (BaseFile | LogFile)[]>(Array.from(shrunk, (partition) => [partition, []]));
   for (const slice of slices) {
     const compacted = draft.compacts?.get(groupKey(slice.partition, slice.fileId));
     left.get(slice.partition)?.push(...filesOf(slice).filter(({ name }) => !compacted?.has(name)));
@@ -192,9 +225,10 @@ export async function partitionRecords(
     }
     for (const field of fields) {
       const own = written.flatMap((file) => summaryOf(file, field) ?? []);
-      const others = older && stats ? older.map((file) => {
-        const known = stats.get(`${file.partition}/${file.name}`)?.get(field.name);
-        return known && fromColumnStats(field, known);
+      const isReplaced = replaced.has(keyOf(partition, field.name));
+      const others = older && (stats || isReplaced) ? older.map((file) => {
+        const known = stats?.get(`${file.partition}/${file.name}`)?.get(field.name);
+        return known && fromColumnStats(field, known) || (isReplaced ? unknownSummary(field.type) : undefined);
       }) : undefined;
       // Log files without rows have no statistics, and neither do files from before a column was there.
       const isTight = others !== undefined && others.every((summary) => summary !== undefined);
@@ -205,8 +239,6 @@ export async function partitionRecords(
   }
   return records;
 }
-
-const filesOf = ({ base, logs }: FileSlice): { partition: string; name: string }[] => [...base ? [base] : [], ...logs.filter(({ cdc }) => !cdc)];
 
 async function allGroups(snapshot: Snapshot, partitions: Iterable<string>): Promise<ReadonlyMap<string, ReadonlySet<string>>> {
   const wanted = [...partitions];

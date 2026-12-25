@@ -16,7 +16,7 @@ import { columnPath, valueAt } from './ordering.js';
 import { mapParallel } from './parallel.js';
 import type { ColumnVector } from './parquet-read.js';
 import type { RowMerge, SliceSource } from './scan.js';
-import { describeType, fieldOf, withMetaFields } from './schema.js';
+import { describeType, fieldOf } from './schema.js';
 import type { HudiField, HudiStruct } from './schema.js';
 import type { Snapshot } from './snapshot.js';
 import type { TableConfig } from './table-config.js';
@@ -112,16 +112,14 @@ export async function secondaryChanges(
   const before = new Map((await snapshot.slices({ groups: touched, signal })).map((slice) => [groupKey(slice.partition, slice.fileId), slice]));
   const after = slicesAfter(draft, before, instant);
   const completed: StoredInstant = { time: instant, action: 'commit', state: 'completed', completionTime: instant, fileName: '' };
-  const schema: HudiStruct = draft.schema ? config.metaFields ? withMetaFields(draft.schema) : draft.schema : stored;
-  const next: SliceSource = { config, storage, versions, until, stored: schema, timeline: timeline.with(completed) };
-  const later = secondaryIndexes(config, definitions, schema.fields);
+  const next: SliceSource = { config, storage, versions, until, stored, timeline: timeline.with(completed) };
   const changes = indexes.map(({ partition, shardKey }) => ({ partition, shardKey, records: new Map<string, MetadataRecord>(), deleted: new Set<string>() }));
   await mapParallel([...new Set([...before.keys(), ...after.keys()])], 4, async (key) => {
     const [old, now] = [before.get(key), after.get(key)];
     const known = indexes.map(() => new Set<string>());
     if (old) {await readEntries(snapshot, old, indexes, merge, signal, (index, entry) => {known[index]?.add(entry);});}
     if (now) {
-      await readEntries(next, now, later, merge, signal, (index, entry) => {
+      await readEntries(next, now, indexes, merge, signal, (index, entry) => {
         if (!known[index]?.delete(entry)) {changes[index]?.records.set(entry, secondaryEntry);}
       });
     }

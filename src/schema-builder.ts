@@ -1,5 +1,5 @@
 import { invalid } from './errors.js';
-import { isMetaField } from './schema.js';
+import { decimalWidth, isMetaField } from './schema.js';
 import type {
   HudiArray, HudiDecimal, HudiEnum, HudiField, HudiFixed, HudiMap, HudiPrimitive, HudiStruct, HudiType, HudiVector,
 } from './schema.js';
@@ -50,12 +50,13 @@ export class SchemaNode<Value, Nullable extends boolean, Input = Value> {
   }
 }
 
-type Builders = Readonly<Record<string, SchemaNode<unknown, boolean>>>;
+/** Column types by name. */
+export type Builders = Readonly<Record<string, SchemaNode<unknown, boolean>>>;
 type ValueOf<B> = B extends SchemaNode<infer Value, boolean, unknown> ? Value : never;
 type InputOf<B> = B extends SchemaNode<unknown, boolean, infer Input> ? Input : never;
 type Flat<T> = { [K in keyof T]: T[K] };
-type BuilderRow<F extends Builders> = { [K in keyof F]: ValueOf<F[K]> };
-type BuilderWriteRow<F extends Builders> = Flat<
+export type BuilderRow<F extends Builders> = { [K in keyof F]: ValueOf<F[K]> };
+export type BuilderWriteRow<F extends Builders> = Flat<
   { [K in keyof F as F[K]['isNullable'] extends true ? never : K]: InputOf<F[K]> }
   & { [K in keyof F as F[K]['isNullable'] extends true ? K : never]?: InputOf<F[K]> | undefined }
 >;
@@ -195,7 +196,9 @@ export function inferSchema<const Rows extends readonly Row[]>(
 }
 
 function decimal(precision: number, scale = 0): SchemaNode<string, false, DecimalInput> {
-  return new SchemaNode<string, false, DecimalInput>({ type: 'decimal', precision, scale }, false);
+  // Spark stores them in a fixed width, and rewrites values of other types only into those.
+  const isValid = Number.isInteger(precision) && precision >= 1 && precision <= 38;
+  return new SchemaNode<string, false, DecimalInput>({ type: 'decimal', precision, scale, ...(isValid && { size: decimalWidth(precision) }) }, false);
 }
 
 function vector(dimension: number): SchemaNode<Float32Array, false, ArrayLike<number>>;

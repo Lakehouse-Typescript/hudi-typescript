@@ -4,7 +4,7 @@ import { compareUtf8 } from './bytes.js';
 import { statsRange } from './column-range.js';
 import { commitMetadata } from './commit-metadata.js';
 import { HudiCommitConflictError, invalid, UnsupportedHudiFeatureError } from './errors.js';
-import type { BaseFile, LogFile } from './file-names.js';
+import { filesOf } from './file-view.js';
 import type { FileSlice } from './file-view.js';
 import type { IndexDefinitions } from './index-definitions.js';
 import { splitsRecordIndex } from './index-update.js';
@@ -247,7 +247,6 @@ export class RowFinder {
     if (!column || !metadata?.has(MetadataPartition.columnStats) || candidates.length === 0) {return candidates;}
     const type = fieldOf(stored, column)?.type ?? 'string';
     const sorted = new Map(Array.from(maps, ([scope, map]) => [scope, [...map.keys()].sort(compareUtf8)]));
-    const filesOf = ({ base, logs }: FileSlice): (BaseFile | LogFile)[] => [...base ? [base] : [], ...logs.filter(({ cdc }) => !cdc)];
     const stats = await metadata.columnStats(candidates.flatMap(filesOf), [column]);
     return candidates.filter((slice) => {
       const wanted = sorted.get(byPartition ? slice.partition : '') as string[];

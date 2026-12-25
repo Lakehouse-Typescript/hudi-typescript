@@ -13,9 +13,8 @@ export const SCHEMA_KEY = 'schema';
 /** @internal The table's schema at an instant, without meta columns. Undefined for a table that has none yet. */
 export async function tableSchema(timeline: Timeline, until: string | undefined, signal?: AbortSignal): Promise<HudiStruct | undefined> {
   const { config } = timeline;
-  const commits = timeline.commits.filter(({ time }) => until === undefined || time <= until).reverse();
   let schema: HudiStruct | undefined;
-  for (const commit of commits) {
+  for await (const commit of timeline.commitsBack(until)) {
     const text = (await commitMetadata(timeline, commit, signal)).extra.get(SCHEMA_KEY);
     if (text) {schema = withoutMetaFields(cachedSchema(text)); break;}
   }

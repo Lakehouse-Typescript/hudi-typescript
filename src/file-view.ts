@@ -18,6 +18,9 @@ export interface FileSlice {
   readonly logs: readonly LogFile[];
 }
 
+/** @internal The files of a slice that have rows. */
+export const filesOf = ({ base, logs }: FileSlice): (BaseFile | LogFile)[] => [...base ? [base] : [], ...logs.filter(({ cdc }) => !cdc)];
+
 /** @internal All slices of a file group, newest first. */
 export interface FileGroup {
   readonly partition: string;

@@ -4,7 +4,7 @@ import { joinRanges, statsRange } from './column-range.js';
 import { HudiError } from './errors.js';
 import { parseDataFile } from './file-names.js';
 import type { BaseFile, LogFile } from './file-names.js';
-import { fileGroups, listDataFiles, listPartitions, pendingCompactions, replacedGroups, visibleSlices } from './file-view.js';
+import { fileGroups, filesOf, listDataFiles, listPartitions, pendingCompactions, replacedGroups, visibleSlices } from './file-view.js';
 import type { FileGroup, FileSlice } from './file-view.js';
 import { resultRanges } from './result-ranges.js';
 import type { FileRanges } from './result-ranges.js';
@@ -15,7 +15,7 @@ import { mapParallel } from './parallel.js';
 import { NULL_PARTITION, partitionTexts } from './partition-path.js';
 import type { Condition, RangeOf, ValueRange } from './predicate.js';
 import { SchemaVersions } from './schema-evolution.js';
-import { kindOf, withMetaFields } from './schema.js';
+import { fieldOf, kindOf, sameType, withMetaFields } from './schema.js';
 import type { HudiStruct, HudiType } from './schema.js';
 import type { HudiStorage } from './storage.js';
 import { checkReadable, noTable, readTableConfig } from './table-config.js';
@@ -97,6 +97,14 @@ export class Snapshot {
       throw new HudiError('SNAPSHOT_UNAVAILABLE', `The table's first commit is after ${until}`);
     }
     const [schema, versions] = await Promise.all([tableSchema(timeline, until, signal), SchemaVersions.load(timeline, until, signal)]);
+    return new Snapshot(storage, timeline, until, schema ?? emptySchema, versions, metadata, this.usesMetadata, this);
+  }
+
+  /** The rows of this snapshot in the schema that the table had at an instant before. */
+  async inSchemaOf(instant: string, signal?: AbortSignal): Promise<Snapshot> {
+    const { storage, timeline, metadata, until } = this;
+    if (!timeline.commits.some(({ time }) => time > instant)) {return this;}
+    const [schema, versions] = await Promise.all([tableSchema(timeline, instant, signal), SchemaVersions.load(timeline, instant, signal)]);
     return new Snapshot(storage, timeline, until, schema ?? emptySchema, versions, metadata, this.usesMetadata, this);
   }
 
@@ -221,16 +229,60 @@ export class Snapshot {
     }
   }
 
+  /** What the metadata table says about columns in some files, by path and by the names that the columns have now. */
+  async statistics(
+    metadata: MetadataTable, files: readonly (BaseFile | LogFile)[], columns: readonly string[],
+  ): Promise<ReadonlyMap<string, ReadonlyMap<string, ColumnStats>>> {
+    const { versions } = this;
+    if (!versions) {return metadata.columnStats(files, columns);}
+    const names = new Map<string, ReadonlyMap<string, readonly string[]>>();
+    for (const instant of new Set(files.map((file) => this.writtenAt(file)))) {
+      names.set(instant, new Map(await Promise.all(columns.map(async (column) => [column, await versions.statisticsNames(column, instant)] as const))));
+    }
+    const stats = await metadata.columnStats(files, [...new Set([...names.values()].flatMap((known) => [...known.values()].flat()))]);
+    return new Map(files.flatMap((file) => {
+      const path = `${file.partition}/${file.name}`;
+      const [own, known] = [stats.get(path), names.get(this.writtenAt(file))];
+      if (!own || !known) {return [];}
+      return [[path, new Map(columns.flatMap((column) => {
+        const found = known.get(column)?.map((name) => own.get(name)).find((stat) => stat !== undefined);
+        return found ? [[column, found] as const] : [];
+      }))] as const];
+    }));
+  }
+
+  /** The commit that wrote a file. Empty for log files of older tables, whose names do not tell. */
+  private writtenAt(file: BaseFile | LogFile): string {
+    return file.kind === 'log' && this.config.version < 8 ? '' : file.instant;
+  }
+
+  /** The ranges of what functions make of a column that has had its name and type in all of the files. */
+  private async resultRanges(metadata: MetadataTable, { results }: Condition, files: readonly (BaseFile | LogFile)[]): Promise<ReadonlyMap<string, FileRanges>> {
+    const { storage, config, versions } = this;
+    let wanted = results;
+    if (versions) {
+      const written = await Promise.all([...new Set(files.map((file) => this.writtenAt(file)))].map((instant) => versions.at(instant)));
+      const isSame = (column: string): boolean => {
+        const known = fieldOf(versions.current, column);
+        return known !== undefined && written.every((version) => {
+          const then = version && fieldOf(version, column);
+          return then?.id === known.id && sameType(then?.type as HudiType, known.type);
+        });
+      };
+      wanted = new Map([...results].filter(([, { column }]) => isSame(column)));
+    }
+    return wanted.size > 0 ? resultRanges(storage, config, metadata, wanted, files) : new Map();
+  }
+
   private async pruneByRanges(metadata: MetadataTable, slices: FileSlice[], condition: Condition): Promise<FileSlice[]> {
-    const { versions, config, storage } = this;
-    // Statistics go by the names that columns had, and a merge function can make up values.
-    if (versions || slices.length === 0 || config.mergeRules().mode === 'custom') {return slices;}
+    const { config } = this;
+    // A merge function can make up values.
+    if (slices.length === 0 || config.mergeRules().mode === 'custom') {return slices;}
     const paths = metadata.has(MetadataPartition.columnStats) ? condition.paths.filter((path) => !config.partitionFields.includes(path)) : [];
-    const filesOf = ({ base, logs }: FileSlice): (BaseFile | LogFile)[] => [...base ? [base] : [], ...logs.filter(({ cdc }) => !cdc)];
     const files = slices.flatMap(filesOf);
     const [stats, results] = await Promise.all([
-      paths.length > 0 ? metadata.columnStats(files, paths) : new Map<string, ReadonlyMap<string, ColumnStats>>(),
-      condition.results.size > 0 ? resultRanges(storage, config, metadata, condition.results, files) : new Map<string, FileRanges>(),
+      paths.length > 0 ? this.statistics(metadata, files, paths) : new Map<string, ReadonlyMap<string, ColumnStats>>(),
+      condition.results.size > 0 ? this.resultRanges(metadata, condition, files) : new Map<string, FileRanges>(),
     ]);
     if (stats.size === 0 && results.size === 0) {return slices;}
     return slices.filter((slice) => {

@@ -7,6 +7,7 @@ import { HudiError, UnsupportedHudiFeatureError } from './errors.js';
 import { expressionIndex, fileRecord, readExpressions } from './expression-index.js';
 import type { FileEntry } from './expression-index.js';
 import type { BaseFile, LogFile } from './file-names.js';
+import { filesOf } from './file-view.js';
 import type { FileSlice } from './file-view.js';
 import type { IndexDefinitions } from './index-definitions.js';
 import { statisticsFields } from './index-update.js';
@@ -127,8 +128,9 @@ export class IndexBuilder {
     const { field, version, kind } = index;
     const records = new Map<string, MetadataRecord>();
     const totals = new Map<string, ColumnSummary>();
-    await mapParallel(await now.slices({ signal: this.signal }), 8, async ({ partition: folder, base, logs }) => {
-      for (const file of [...base ? [base] : [], ...logs.filter(({ cdc }) => !cdc)]) {
+    await mapParallel(await now.slices({ signal: this.signal }), 8, async (slice) => {
+      const folder = slice.partition;
+      for (const file of filesOf(slice)) {
         const key = `${JSON.stringify(definition)}\n${file.path}`;
         let result = this.results.get(key);
         if (!result) {
@@ -184,8 +186,9 @@ export class IndexBuilder {
     const fields = this.fields(source);
     const version = statsVersion(source.settings.config);
     const totals = new Map<string, (ColumnSummary | undefined)[]>();
-    await mapParallel(await source.now.slices({ signal: this.signal }), 8, async ({ partition, base, logs }) => {
-      for (const file of [...base ? [base] : [], ...logs.filter(({ cdc }) => !cdc)]) {
+    await mapParallel(await source.now.slices({ signal: this.signal }), 8, async (slice) => {
+      const { partition } = slice;
+      for (const file of filesOf(slice)) {
         const summaries = await this.summarize(source, fields, file);
         const known = totals.get(partition);
         totals.set(partition, fields.map((field, slot) => {

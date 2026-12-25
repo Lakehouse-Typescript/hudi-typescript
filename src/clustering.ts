@@ -1,5 +1,6 @@
 import { BaseFileFormat } from './base-file-write.js';
 import { BucketIndex } from './bucket-index.js';
+import { statsRange } from './column-range.js';
 import type { CompactionOperation } from './commit-metadata.js';
 import { plannedSlice, sliceMetrics } from './compaction.js';
 import { pendingClusterings } from './conflicts.js';
@@ -80,12 +81,16 @@ async function inOrder(snapshot: Snapshot, slices: readonly FileSlice[], column:
   const field = column === undefined ? undefined : fieldOf(snapshot.schema, column);
   if (!field || !snapshot.metadata?.has(MetadataPartition.columnStats)) {return slices;}
   const files = slices.flatMap(({ base }) => base ?? []);
-  const stats = await snapshot.metadata.columnStats(files, [field.name]);
-  const lowest = (slice: FileSlice): unknown => slice.base && stats.get(`${slice.partition}/${slice.base.name}`)?.get(field.name)?.min;
+  const stats = await snapshot.statistics(snapshot.metadata, files, [field.name]);
   const compare = comparator(field.type);
-  return slices.map((slice) => ({ slice, least: lowest(slice) })).sort((left, right) => left.least === undefined || left.least === null
-    ? right.least === undefined || right.least === null ? 0 : 1 : right.least === undefined || right.least === null ? -1 : compare(left.least, right.least))
-    .map(({ slice }) => slice);
+  const known: { readonly slice: FileSlice; readonly least: unknown }[] = [];
+  const others: FileSlice[] = [];
+  for (const slice of slices) {
+    const own = slice.base && stats.get(`${slice.partition}/${slice.base.name}`)?.get(field.name);
+    const least = own && statsRange(own, field.type)?.min;
+    if (least === undefined) {others.push(slice);} else {known.push({ slice, least });}
+  }
+  return [...known.sort((left, right) => compare(left.least, right.least)).map(({ slice }) => slice), ...others];
 }
 
 async function planClustering({ snapshot, settings }: Planning, wanted: Iterable<string | object> | undefined, signal: AbortSignal | undefined): Promise<Uint8Array | undefined> {

@@ -17,6 +17,7 @@ import { PARTITION_FILE } from './partition-files.js';
 import type { TimeInput } from './read-options.js';
 import type { RollbackRequest } from './rollback.js';
 import { rollbackRecord } from './rollback.js';
+import { removeHistory } from './schema-evolution.js';
 import { hasColumn } from './secondary-index.js';
 import { serviceContext } from './service.js';
 import type { ServiceOptions } from './service.js';
@@ -95,13 +96,13 @@ async function undo(timeline: Timeline, storage: WritableStorage, undone: readon
     own?.push(file);
     (own ? emptied : kept).add(file.partition);
   }
+  await removeHistory(storage, new Set(undone.map(({ time }) => time)));
   const requests = new Map<string, RollbackRequest[]>();
   for (const { time, action } of undone) {
     const known = timeline.writes.find((instant) => instant.time === time && instant.state === 'completed');
     if (known) {await storage.remove(joinKey(timeline.config.timelineFolder, known.fileName));}
     const own = files.get(time) ?? [];
     await removeFiles(storage, own.map(({ path }) => path));
-    await storage.remove(`.hoodie/.schema/${time}.schemacommit`);
     await removeMarkers(storage, time);
     await removeHeartbeat(storage, time);
     for (const [planned, completed] of Object.entries(completedAction)) {if (completed === action) {await writer.remove(time, planned as InstantAction);}}

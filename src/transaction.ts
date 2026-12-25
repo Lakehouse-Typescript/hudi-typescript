@@ -1,8 +1,9 @@
 import { nextInstant, sleep } from './clock.js';
+import { movedStatistics } from './column-moves.js';
 import { requestedDetails } from './commit-metadata.js';
 import type { CommitMetadata, WriteStat } from './commit-metadata.js';
 import { checkConflicts } from './conflicts.js';
-import { schemaName } from './create-table.js';
+import { schemaName, statsVersion } from './create-table.js';
 import type { Draft } from './draft.js';
 import { HudiCommitConflictError, HudiError, UnsupportedHudiFeatureError } from './errors.js';
 import { expressionChanges, expressionEntries, expressionIndexes } from './expression-index.js';
@@ -14,14 +15,14 @@ import { acquireLock } from './locks.js';
 import type { HudiLock } from './locks.js';
 import { Markers, removeMarkers } from './markers.js';
 import type { Marker } from './markers.js';
-import { MetadataTable } from './metadata-table.js';
+import { MetadataPartition, MetadataTable } from './metadata-table.js';
 import { MetadataWriter } from './metadata-write.js';
 import { mapParallel } from './parallel.js';
 import { markPartition } from './partition-files.js';
 import { pendingRollbacks, rollbackFailedWrites } from './rollback.js';
-import { EVOLVED_SCHEMA_KEY, printEvolvedSchema } from './schema-evolution.js';
-import { printAvroSchema } from './schema.js';
-import type { HudiStruct } from './schema.js';
+import { EVOLVED_SCHEMA_KEY, printEvolvedSchema, saveHistory, schemaHistory, withVersion } from './schema-evolution.js';
+import { fieldOf, printAvroSchema } from './schema.js';
+import type { HudiField, HudiStruct } from './schema.js';
 import { secondaryChanges, secondaryIndexes } from './secondary-index.js';
 import { Settings } from './settings.js';
 import { Snapshot } from './snapshot.js';
@@ -170,7 +171,9 @@ export interface Begun extends Opened {
 /** @internal */
 export async function transactionOf({ storage, timeline, settings, instant, action, heartbeat }: Begun, keepsPlan: boolean, signal: AbortSignal | undefined): Promise<Transaction> {
   try {
-    const [snapshot, definitions] = await Promise.all([Snapshot.at(timeline, { signal }), IndexDefinitions.load(storage, timeline.config, signal)]);
+    const [latest, definitions] = await Promise.all([Snapshot.at(timeline, { signal }), IndexDefinitions.load(storage, timeline.config, signal)]);
+    // A plan from before a change of columns is carried out with those that the table had then, as files go by the schema of their instant.
+    const snapshot = await latest.inSchemaOf(instant, signal);
     // Fails on indexes that cannot be kept up to date before anything is written.
     const { stored: { fields } } = snapshot;
     secondaryIndexes(timeline.config, definitions, fields);
@@ -250,26 +253,46 @@ export async function publish(context: WriteContext, transaction: Transaction, d
       Snapshot.at(timeline, { metadata: false, signal }), MetadataTable.open(timeline, signal, true), IndexDefinitions.load(storage, config, signal),
     ]);
     await check(now);
-    if (config.writtenMetadataPartitions.some((name) => !transaction.config.writtenMetadataPartitions.includes(name) || !known.same(transaction.definitions, name))) {
-      throw new HudiCommitConflictError(`The table got a new index while commit ${instant} was being written. Nothing of ${instant} is visible`);
+    if (!sameSchema(now, snapshot) && (draft.columns || !sameSchema(await now.inSchemaOf(instant, signal), snapshot))) {
+      throw new HudiCommitConflictError(`Another writer changed the columns of the table while commit ${instant} was being written. Nothing of ${instant} is visible`);
     }
-    const schema = draft.schema ?? snapshot.schema;
+    const newIndex = (): Error => new HudiCommitConflictError(`The table got a new index while commit ${instant} was being written. Nothing of ${instant} is visible`);
+    const isNew = (name: string): boolean => !transaction.config.writtenMetadataPartitions.includes(name)
+      || name !== MetadataPartition.columnStats && !known.same(transaction.definitions, name);
+    if (config.writtenMetadataPartitions.some(isNew)) {throw newIndex();}
+    const { columns } = draft;
     if (metadata) {
       let definitions = known;
-      if (draft.schema) {
-        definitions = withSchema(definitions, config, snapshot.schema, draft.schema, settings);
+      if (columns) {
+        definitions = withSchema(definitions, config, snapshot.schema, columns.schema, settings, columns.moved);
         if (definitions.names.length > 0) {await definitions.save(storage, config);}
       }
-      const fields = statisticsFields(config, schema, definitions, settings);
-      const update = { instant, draft, now, metadata, fields, definitions };
-      const changes = [...await indexChanges(update), ...values.filter(({ partition }) => metadata.has(partition)), ...await expressionChanges(entries, update)];
+      const fields = statisticsFields(config, columns?.schema ?? now.schema, definitions, settings);
+      const sourceOf = await sourcesOf(transaction, now);
+      const collected = new Set(statisticsFields(config, snapshot.schema, transaction.definitions, transaction.settings).map(({ name }) => name));
+      const isUnknown = (field: HudiField): boolean => {
+        const source = sourceOf(field);
+        return source !== undefined && !collected.has(source.name);
+      };
+      if (draft.files.length > 0 && fields.some(isUnknown)) {throw newIndex();}
+      const update = { instant, draft, now, metadata, fields, sourceOf, definitions };
+      const isIndexed = new Set(fields.map(({ name }) => name));
+      const moved = columns ? await movedStatistics(now, metadata, columns.moved.filter(({ field }) => isIndexed.has(field.name)), statsVersion(config), signal) : [];
+      const changes = [
+        ...(await indexChanges(update)).filter(({ partition }) => !moved.some((other) => other.partition === partition)), ...moved,
+        ...values.filter(({ partition }) => metadata.has(partition)), ...await expressionChanges(entries, update),
+      ];
       await new MetadataWriter(storage, config).commit(instant, changes, metadata);
     }
-    const versions = snapshot.versions?.current;
+    const versions = columns ? columns.versions : snapshot.versions && { current: snapshot.versions.current, before: [] };
+    if (versions) {
+      const history = withVersion(columns ? versions.before : await schemaHistory(timeline, signal), versions.current);
+      await saveHistory(storage, timeline, instant, nextInstant(config.zone, timeline.latestTime), history);
+    }
     const details: CommitMetadata = {
       stats: byPartition(draft.files), replaced: draft.replaced ?? new Map(), operation, compacted,
       extra: new Map([
-        [SCHEMA_KEY, schemaText(config, schema)], ...(versions ? [[EVOLVED_SCHEMA_KEY, printEvolvedSchema(versions)] as const] : []), ...draft.extra ?? [],
+        [SCHEMA_KEY, schemaText(config, columns?.schema ?? snapshot.schema)], ...(versions ? [[EVOLVED_SCHEMA_KEY, printEvolvedSchema(versions.current)] as const] : []), ...draft.extra ?? [],
       ]),
     };
     if (!lock.isHeld()) {throw new HudiError('LOCK_TIMEOUT', `The lock of ${storage.location} was lost before commit ${instant} could complete`);}
@@ -278,6 +301,19 @@ export async function publish(context: WriteContext, transaction: Transaction, d
     const after = timeline.with({ time: instant, action, state: 'completed', completionTime: completion, fileName: `${instant}_${completion}.${action}` });
     context.onPublished?.({ context, timeline: after, metadata: metadata?.timeline });
   });
+}
+
+const sameSchema = (left: Snapshot, right: Snapshot): boolean =>
+  (left.versions?.current.version ?? '0') === (right.versions?.current.version ?? '0') && JSON.stringify(left.schema) === JSON.stringify(right.schema);
+
+/** Finds what the columns of the table were when a writer began. */
+async function sourcesOf({ snapshot, instant }: Transaction, now: Snapshot): Promise<(field: HudiField) => HudiField | undefined> {
+  const { stored } = snapshot;
+  const written = await now.versions?.at(instant);
+  return ({ name }) => {
+    const id = now.versions && written && fieldOf(now.versions.current, name)?.id;
+    return fieldOf(stored, id === undefined ? name : written?.fields.find((field) => field.id === id)?.name ?? '');
+  };
 }
 
 /** A write that failed may have arrived all the same. */

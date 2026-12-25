@@ -1,4 +1,4 @@
-import { statsRange } from './column-range.js';
+import { statsRange, unknownSummary } from './column-range.js';
 import type { IndexDefinition } from './index-definitions.js';
 import type { ColumnStats, StatValue } from './metadata-record.js';
 import { MetadataPartition } from './metadata-table.js';
@@ -125,4 +125,13 @@ export function joinSummaries({ type }: HudiField, left: ColumnSummary, right: C
     min: pick(left.min, right.min, 1), max: pick(left.max, right.max, -1), nulls: left.nulls + right.nulls, values: left.values + right.values,
     bytes: left.bytes + right.bytes, uncompressedBytes: left.uncompressedBytes + right.uncompressedBytes,
   };
+}
+
+/** @internal Whether bounds of a column can be put together with older ones. Changes of its type can leave some that differ. */
+export function isComparable({ name, type }: HudiField, older: ColumnStats, version: StatsVersion): boolean {
+  const known = older.min ?? older.max;
+  const sample = unknownSummary(type);
+  if (!known || !sample) {return true;}
+  const own = toColumnStats('', { name, type, nullable: true }, sample, version);
+  return known.type === own.min?.type && older.valueType?.ordinal === own.valueType?.ordinal && older.valueType?.info === own.valueType?.info;
 }

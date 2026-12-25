@@ -1,9 +1,12 @@
 import { commitMetadata } from './commit-metadata.js';
 import { corrupt, invalid } from './errors.js';
 import { cachedSchema } from './log-format.js';
-import { fieldOf, isMetaField, storedField, withMetaFields } from './schema.js';
+import { fieldOf, isMetaField, sameType, storedField, withMetaFields, withoutMetaFields } from './schema.js';
 import type { HudiField, HudiStruct, HudiType } from './schema.js';
-import { decodeUtf8, isRecord } from './text.js';
+import { removeFiles } from './storage.js';
+import type { WritableStorage } from './storage.js';
+import { decodeUtf8, encodeUtf8, isRecord } from './text.js';
+import { isCommit } from './timeline.js';
 import type { Timeline } from './timeline.js';
 
 /** The commit metadata entry that holds the schema with column ids. */
@@ -19,7 +22,11 @@ export interface EvolvedSchema extends HudiStruct {
   readonly maxId: number;
 }
 
-const variantIds = { metadata: -1, value: -2 } as const;
+// Hudi gives the parts of these types ids that no column has.
+const variantIds: readonly (readonly [name: string, id: number])[] = [['metadata', -2], ['value', -1]];
+const blobIds: readonly (readonly [name: string, id: number])[] = [['type', -10], ['data', -11], ['reference', -12]];
+const isMadeOf = (fields: readonly HudiField[], ids: typeof variantIds): boolean =>
+  fields.length === ids.length && ids.every(([name]) => fields.some((field) => field.name === name && (field.id as number) < 0));
 
 const primitives: Readonly<Record<string, HudiType>> = {
   boolean: 'boolean', int: 'int', long: 'long', float: 'float', double: 'double', date: 'date', time: 'time_micros',
@@ -71,7 +78,8 @@ function parseType(json: unknown): HudiType {
       ...(typeof field.doc === 'string' && { doc: field.doc }),
     };
   });
-  if (fields.length === 2 && fields.every(({ name, id }) => id === variantIds[name as keyof typeof variantIds])) {return 'variant';}
+  if (isMadeOf(fields, variantIds)) {return 'variant';}
+  if (isMadeOf(fields, blobIds)) {return 'blob';}
   return { type: 'struct', fields };
 }
 
@@ -113,14 +121,17 @@ export function parseSchemaHistory(text: string): EvolvedSchema[] {
 }
 
 function typeJson(type: HudiType): unknown {
-  if (typeof type === 'string') {
-    if (type === 'variant') {
-      return { type: 'record', fields: Object.entries(variantIds).map(([name, id]) => ({
-        id, name, optional: false, type: 'binary', doc: `Variant ${name} component`,
-      })) };
-    }
-    return primitiveNames[type] ?? type;
+  if (type === 'variant') {
+    return { type: 'record', fields: variantIds.map(([name, id]) => ({ id, name, optional: false, type: 'binary', doc: `Variant ${name} component` })) };
   }
+  if (type === 'blob') {
+    const reference = [['external_path', false, 'string'], ['offset', true, 'long'], ['length', true, 'long'], ['managed', false, 'boolean']];
+    return { type: 'record', fields: [
+      { id: -10, name: 'type', optional: false, type: 'string' }, { id: -11, name: 'data', optional: true, type: 'binary' },
+      { id: -12, name: 'reference', optional: true, type: { type: 'record', fields: reference.map(([name, optional, kind], id) => ({ id, name, optional, type: kind })) } },
+    ] };
+  }
+  if (typeof type === 'string') {return primitiveNames[type] ?? type;}
   switch (type.type) {
     case 'decimal': return type.size === undefined ? `decimal_bytes(${type.precision}, ${type.scale})`
       : `decimal_fixed(${type.precision}, ${type.scale})[${type.size}]`;
@@ -173,9 +184,9 @@ function numberType(type: HudiType, ids: IdSequence): HudiType {
 }
 
 /** @internal Gives ids to the columns of a schema that has none. */
-export function numberSchema(schema: HudiStruct, version = '0'): EvolvedSchema {
+export function numberSchema(schema: HudiStruct, metaFields = true, version = '0'): EvolvedSchema {
   const ids = { next: 0 };
-  const struct = numberType(withMetaFields(schema), ids) as HudiStruct;
+  const struct = numberType(metaFields ? withMetaFields(schema) : schema, ids) as HudiStruct;
   return { ...struct, version, maxId: ids.next - 1 };
 }
 
@@ -206,42 +217,153 @@ function alignField(field: HudiField, current: HudiStruct, file: HudiStruct): Hu
   return { ...field, type, ...(source.name !== field.name && { stored: source.name }) };
 }
 
+const histories = new WeakMap<Timeline, Promise<readonly EvolvedSchema[]>>();
+
+/** @internal Every version of the schema that a table keeps, newest first. Empty for one that goes by column names alone. */
+export function schemaHistory(timeline: Timeline, signal?: AbortSignal): Promise<readonly EvolvedSchema[]> {
+  let history = histories.get(timeline);
+  if (!history) {
+    history = readHistory(timeline, signal);
+    history.catch(() => {histories.delete(timeline);});
+    histories.set(timeline, history);
+  }
+  return history;
+}
+
+const isHistoryFile = (name: string): boolean => name.endsWith('.schemacommit');
+const instantOf = (name: string): string => name.split(/[._]/u, 1)[0] as string;
+
+async function readHistory({ storage, commits }: Timeline, signal: AbortSignal | undefined): Promise<readonly EvolvedSchema[]> {
+  const completed = new Set(commits.map(({ time }) => time));
+  const latest = (await storage.list(SCHEMA_FOLDER, signal)).map(({ name }) => name)
+    .filter((name) => isHistoryFile(name) && completed.has(instantOf(name))).sort().at(-1);
+  return latest === undefined ? [] : parseSchemaHistory(decodeUtf8(await storage.read(`${SCHEMA_FOLDER}/${latest}`, undefined, signal)));
+}
+
+/** @internal Puts the versions next to a commit that is about to complete, and removes those of commits that are gone from the timeline. */
+export async function saveHistory(
+  storage: WritableStorage, { instants }: Timeline, instant: string, completion: string, versions: readonly EvolvedSchema[],
+): Promise<void> {
+  const known = new Set(instants.map(({ time }) => time));
+  const gone = (await storage.list(SCHEMA_FOLDER)).filter(({ name }) => !known.has(instantOf(name)));
+  await storage.replace(`${SCHEMA_FOLDER}/${instant}_${completion}.schemacommit`, encodeUtf8(printSchemaHistory(versions)));
+  await removeFiles(storage, gone.map(({ name }) => `${SCHEMA_FOLDER}/${name}`));
+}
+
+/** @internal Removes the versions that some commits kept. */
+export async function removeHistory(storage: WritableStorage, instants: ReadonlySet<string>): Promise<void> {
+  const names = (await storage.list(SCHEMA_FOLDER)).map(({ name }) => name).filter((name) => instants.has(instantOf(name)));
+  await removeFiles(storage, names.map((name) => `${SCHEMA_FOLDER}/${name}`));
+}
+
+/** @internal A history with one more version, unless it has it. */
+export function withVersion(history: readonly EvolvedSchema[], version: EvolvedSchema | undefined): readonly EvolvedSchema[] {
+  return !version || history.some((known) => known.version === version.version) ? history : [version, ...history];
+}
+
+/** A type with the columns that it once had. One that comes back gets its values back in a table that goes by names. */
+function withFormer(type: HudiType, former: HudiType): HudiType {
+  if (typeof type === 'string' || typeof former === 'string') {return type;}
+  if (type.type === 'array' && former.type === 'array') {return { ...type, element: withFormer(type.element, former.element) };}
+  if (type.type === 'map' && former.type === 'map') {return { ...type, value: withFormer(type.value, former.value) };}
+  if (type.type !== 'struct' || former.type !== 'struct') {return type;}
+  return { ...type, fields: [
+    ...type.fields.map((field) => {
+      const own = fieldOf(former, field.name);
+      return own ? { ...field, type: withFormer(field.type, own.type) } : field;
+    }),
+    ...former.fields.filter(({ name }) => !fieldOf(type, name)),
+  ] };
+}
+
+/** @internal The versions that the schema of a table without ids went through, newest first. */
+export async function plainHistory(timeline: Timeline, schema: HudiStruct, signal?: AbortSignal): Promise<readonly EvolvedSchema[]> {
+  const { config } = timeline;
+  const texts: { time: string; text: string }[] = [];
+  for (const commit of [...await timeline.archived(), ...timeline.commits]) {
+    if (!isCommit(commit)) {continue;}
+    const { extra, operation } = await commitMetadata(timeline, commit, signal);
+    const text = extra.get('schema');
+    if (text && !keepsSchema.has(operation) && text !== texts.at(-1)?.text) {texts.push({ time: commit.time, text });}
+  }
+  texts.sort((left, right) => left.time < right.time ? -1 : 1);
+  const history: EvolvedSchema[] = [];
+  let known: EvolvedSchema | undefined;
+  for (const { time, plain } of [...texts.map(({ time, text }) => ({ time, plain: cachedSchema(text) })), { time: timeline.latestTime, plain: schema }]) {
+    const next: EvolvedSchema = known ? adopted(plain, known, time) : numberSchema(plain, config.metaFields);
+    if (!history[0] || !sameVersion(history[0], next)) {history.unshift(next);}
+    known = known ? { ...withFormer(next, known) as HudiStruct, version: next.version, maxId: next.maxId } : next;
+  }
+  return history;
+}
+
+const sameVersion = (left: EvolvedSchema, right: EvolvedSchema): boolean => printEvolvedSchema({ ...left, version: '0' }) === printEvolvedSchema({ ...right, version: '0' });
+
+/** Services write rows with the schema of the time when they were planned. */
+const keepsSchema: ReadonlySet<string> = new Set(['CLUSTER', 'COMPACT', 'LOG_COMPACT', 'INDEX']);
+
+const versionAt = (versions: readonly EvolvedSchema[], instant: string): EvolvedSchema | undefined => {
+  const time = /^\d+$/u.test(instant) ? BigInt(instant) : 0n;
+  return versions.filter(({ version }) => BigInt(version) <= time).sort((left, right) => BigInt(left.version) < BigInt(right.version) ? 1 : -1)[0];
+};
+
+/** Gives the columns of a type the ids that they have in another version, and new ones to those that it lacks. */
+function adoptIds(type: HudiType, known: HudiType, ids: IdSequence): HudiType {
+  if (typeof type === 'string' || typeof known === 'string') {return numberType(type, ids);}
+  if (type.type === 'array' && known.type === 'array') {
+    return { ...type, element: adoptIds(type.element, known.element, ids), elementId: known.elementId ?? ids.next++ };
+  }
+  if (type.type === 'map' && known.type === 'map') {
+    return { ...type, value: adoptIds(type.value, known.value, ids), keyId: known.keyId ?? ids.next++, valueId: known.valueId ?? ids.next++ };
+  }
+  if (type.type !== 'struct' || known.type !== 'struct') {return numberType(type, ids);}
+  return { ...type, fields: type.fields.map((field) => {
+    const own = fieldOf(known, field.name);
+    return own?.id === undefined ? { ...field, id: ids.next++, type: numberType(field.type, ids) } : { ...field, id: own.id, type: adoptIds(field.type, own.type, ids) };
+  }) };
+}
+
+/** The version of a table after a commit by a writer that does not know about column ids, and leaves them out. */
+function adopted(schema: HudiStruct, before: EvolvedSchema, instant: string): EvolvedSchema {
+  const ids = { next: before.maxId + 1 };
+  const meta = before.fields.filter(({ name }) => isMetaField(name));
+  const { fields } = adoptIds(withoutMetaFields(schema), before, ids) as HudiStruct;
+  const own: EvolvedSchema = { type: 'struct', fields: [...meta, ...fields], version: before.version, maxId: ids.next - 1 };
+  return sameVersion(own, before) ? before : { ...own, version: instant };
+}
+
+/** The version that the last commit up to an instant names. */
+async function namedVersion(timeline: Timeline, until: string | undefined, signal: AbortSignal | undefined): Promise<EvolvedSchema | undefined> {
+  let fallback: string | undefined;
+  for await (const commit of timeline.commitsBack(until)) {
+    const { extra, operation } = await commitMetadata(timeline, commit, signal);
+    const text = extra.get(EVOLVED_SCHEMA_KEY);
+    if (keepsSchema.has(operation)) {fallback ??= text; continue;}
+    if (text) {return parseEvolvedSchema(text);}
+    const plain = extra.get('schema');
+    if (!plain) {continue;}
+    const before = versionAt(await schemaHistory(timeline, signal), commit.time);
+    return before && adopted(cachedSchema(plain), before, commit.time);
+  }
+  return fallback ? parseEvolvedSchema(fallback) : until === undefined ? undefined : versionAt(await schemaHistory(timeline, signal), until);
+}
+
 /** @internal The versions of a table's schema, for tables whose columns were renamed, dropped or changed. */
 export class SchemaVersions {
   private readonly versions = new Map<string, Promise<EvolvedSchema | undefined>>();
-  private stored: Promise<readonly EvolvedSchema[]> | undefined;
 
   private constructor(private readonly timeline: Timeline, readonly current: EvolvedSchema, private readonly signal?: AbortSignal) {}
 
   /** Undefined for a table that goes by column names alone. */
   static async load(timeline: Timeline, until: string | undefined, signal?: AbortSignal): Promise<SchemaVersions | undefined> {
-    for (const commit of timeline.commits.filter(({ time }) => until === undefined || time <= until).reverse()) {
-      const { extra } = await commitMetadata(timeline, commit, signal);
-      const text = extra.get(EVOLVED_SCHEMA_KEY);
-      if (text) {return new SchemaVersions(timeline, parseEvolvedSchema(text), signal);}
-      // Commits before the first change have a schema without ids, and so do all before them.
-      if (extra.get('schema')) {return undefined;}
-    }
-    return undefined;
-  }
-
-  /** All versions kept by the table, newest first. */
-  history(): Promise<readonly EvolvedSchema[]> {
-    this.stored ??= this.readHistory();
-    return this.stored;
-  }
-
-  private async readHistory(): Promise<readonly EvolvedSchema[]> {
-    const { timeline, signal } = this;
-    const { storage } = timeline;
-    const completed = new Set(timeline.commits.map(({ time }) => time));
-    const latest = (await storage.list(SCHEMA_FOLDER, signal)).map(({ name }) => name)
-      .filter((name) => name.endsWith('.schemacommit') && completed.has(name.split(/[._]/u)[0] as string)).sort().at(-1);
-    return latest === undefined ? [] : parseSchemaHistory(decodeUtf8(await storage.read(`${SCHEMA_FOLDER}/${latest}`, undefined, signal)));
+    // Most tables need it, or tell that they have none, in the next step.
+    schemaHistory(timeline, signal).catch(() => undefined);
+    const current = await namedVersion(timeline, until, signal);
+    return current && new SchemaVersions(timeline, current, signal);
   }
 
   /** The schema that a commit wrote its files with. */
-  private at(instant: string): Promise<EvolvedSchema | undefined> {
+  at(instant: string): Promise<EvolvedSchema | undefined> {
     let version = this.versions.get(instant);
     if (!version) {
       version = this.find(instant);
@@ -256,12 +378,26 @@ export class SchemaVersions {
     const extra = commit && (await commitMetadata(timeline, commit, signal)).extra;
     const own = extra?.get(EVOLVED_SCHEMA_KEY);
     if (own) {return parseEvolvedSchema(own);}
-    const time = /^\d+$/u.test(instant) ? BigInt(instant) : 0n;
-    const [version] = (await this.history()).filter((candidate) => BigInt(candidate.version) <= time)
-      .sort((left, right) => BigInt(left.version) < BigInt(right.version) ? 1 : -1);
+    const version = versionAt(await schemaHistory(timeline, signal), instant);
     if (version) {return version;}
     const plain = extra?.get('schema');
-    return plain ? numberSchema(cachedSchema(plain)) : undefined;
+    return plain ? numberSchema(cachedSchema(plain), timeline.config.metaFields) : undefined;
+  }
+
+  /**
+   * The names under which statistics of a file can be those of a column, given the commit that wrote the file. A name that another
+   * column had since is not among them.
+   */
+  async statisticsNames(column: string, instant: string): Promise<readonly string[]> {
+    if (isMetaField(column)) {return [column];}
+    const id = fieldOf(this.current, column)?.id;
+    const written = await this.at(instant);
+    if (id === undefined || !written) {return [];}
+    const later = (await schemaHistory(this.timeline, this.signal)).filter(({ version }) => BigInt(version) > BigInt(written.version));
+    if (later.length === 0 && written.version !== this.current.version) {return [];}
+    const versions = [...later, written];
+    const names = new Set([column, ...versions.flatMap(({ fields }) => fields.find((field) => field.id === id)?.name ?? [])]);
+    return [...names].filter((name) => versions.every((version) => (fieldOf(version, name)?.id ?? id) === id));
   }
 
   /** The columns with the names they have in a file that `instant` wrote. */
@@ -371,13 +507,14 @@ export function changeSchema(schema: EvolvedSchema, change: SchemaChange, versio
     const replace = (values: Partial<HudiField>): readonly HudiField[] => fields.map((other) => other === field ? { ...field, ...values } : other);
     switch (change.op) {
       case 'drop':
-        if (fields.length === 1) {throw invalid(`${JSON.stringify(column)} is the last column of its struct`);}
+        if (fields.every((other) => other === field || isMetaField(other.name))) {throw invalid(`${JSON.stringify(column)} is the only column there is`);}
         return fields.filter((other) => other !== field);
       case 'rename':
         if (change.name === '' || change.name.includes('.')) {throw invalid(`Not a column name: ${JSON.stringify(change.name)}`);}
         taken(fields.filter((other) => other !== field), change.name);
         return replace({ name: change.name });
       case 'type':
+        if (sameType(field.type, change.type)) {return fields;}
         checkTypeChange(column, field.type, change.type);
         return replace({ type: change.type });
       case 'nullable': return replace({ nullable: true });

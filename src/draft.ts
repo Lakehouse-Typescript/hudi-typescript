@@ -1,7 +1,8 @@
 import type { BloomFilterType } from './bloom-filter.js';
 import type { WriteStat } from './commit-metadata.js';
 import type { ColumnSummary } from './parquet-write.js';
-import type { HudiStruct } from './schema.js';
+import type { EvolvedSchema } from './schema-evolution.js';
+import type { HudiField, HudiStruct } from './schema.js';
 import type { FileIds, Snapshot } from './snapshot.js';
 
 /** @internal A data file that a commit adds. */
@@ -26,6 +27,21 @@ export interface RemovedKeys {
   readonly keys: readonly string[];
 }
 
+/** @internal A column that has another name or type from now on, or that takes the name of one from before. */
+export interface MovedColumn {
+  readonly field: HudiField;
+  /** What it was until now. Undefined for a new column with a name from before. */
+  readonly source: HudiField | undefined;
+}
+
+/** @internal New columns of a table. */
+export interface ColumnsChange {
+  readonly schema: HudiStruct;
+  /** The same with ids, and all versions before, newest first. For tables that go by ids. */
+  readonly versions?: { readonly current: EvolvedSchema; readonly before: readonly EvolvedSchema[] } | undefined;
+  readonly moved: readonly MovedColumn[];
+}
+
 /** @internal What a commit is going to change. */
 export interface Draft {
   readonly files: readonly WrittenFile[];
@@ -40,7 +56,7 @@ export interface Draft {
   readonly removed?: readonly RemovedKeys[] | undefined;
   readonly extra?: ReadonlyMap<string, string> | undefined;
   /** The table's columns from this commit on, unless they stay the same. */
-  readonly schema?: HudiStruct | undefined;
+  readonly columns?: ColumnsChange | undefined;
   /** Whether file groups that others changed meanwhile now have a key that this commit adds. */
   readonly clashes?: ((now: Snapshot, changed: FileIds) => Promise<boolean>) | undefined;
 }

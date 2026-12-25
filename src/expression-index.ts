@@ -23,8 +23,7 @@ import { mapParallel } from './parallel.js';
 import type { ColumnSummary } from './parquet-write.js';
 import { sliceReader } from './scan.js';
 import type { SliceSource } from './scan.js';
-import { withMetaFields } from './schema.js';
-import type { HudiField, HudiStruct } from './schema.js';
+import type { HudiField } from './schema.js';
 import type { Settings } from './settings.js';
 import type { Snapshot } from './snapshot.js';
 import type { TableConfig } from './table-config.js';
@@ -135,11 +134,10 @@ export type ExpressionEntries = ReadonlyMap<ExpressionIndex, ReadonlyMap<string,
 export async function expressionEntries(
   { config, storage, timeline, versions, stored, until }: Snapshot, definitions: IndexDefinitions, draft: Draft, instant: string, settings: Settings, signal: AbortSignal | undefined,
 ): Promise<ExpressionEntries> {
-  const schema: HudiStruct = draft.schema ? config.metaFields ? withMetaFields(draft.schema) : draft.schema : stored;
-  const indexes = expressionIndexes(config, definitions, schema.fields, settings);
+  const indexes = expressionIndexes(config, definitions, stored.fields, settings);
   if (indexes.length === 0) {return new Map();}
   const completed: StoredInstant = { time: instant, action: 'commit', state: 'completed', completionTime: instant, fileName: '' };
-  const source: SliceSource = { config, storage, versions, until, stored: schema, timeline: timeline.with(completed) };
+  const source: SliceSource = { config, storage, versions, until, stored, timeline: timeline.with(completed) };
   const entries = await mapParallel(draft.files, 4, async ({ stat }) => {
     const file = parseDataFile(stat.partitionPath, statFileName(stat), stat.fileSizeInBytes);
     return [stat.path, file ? await readExpressions(source, file, indexes, signal) : []] as const;

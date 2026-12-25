@@ -13,6 +13,8 @@ import { decodeUtf8, isRecord } from './text.js';
 const writeActions: ReadonlySet<InstantAction> = new Set([
   'commit', 'deltacommit', 'replacecommit', 'compaction', 'logcompaction', 'clustering',
 ]);
+/** @internal Whether an instant is a completed commit. */
+export const isCommit = ({ action, state }: StoredInstant): boolean => state === 'completed' && writeActions.has(action);
 /** @internal The metadata table begins its parts with instants before all others. */
 export const FIRST_INSTANTS = '00000000000000';
 const stateOrder = { requested: 0, inflight: 1, completed: 2 } as const;
@@ -71,7 +73,17 @@ export class Timeline {
 
   /** Completed commits, oldest first. */
   get commits(): StoredInstant[] {
-    return this.instants.filter(({ action, state }) => state === 'completed' && writeActions.has(action));
+    return this.instants.filter(isCommit);
+  }
+
+  /** Completed commits up to an instant, newest first. Goes on in the archive. */
+  async *commitsBack(until: string | undefined): AsyncGenerator<StoredInstant> {
+    const own = this.commits.filter(({ time }) => until === undefined || time <= until).reverse();
+    yield* own.filter(({ time }) => time >= this.start);
+    if (this.instants.length === 0) {return;}
+    const older = new Map([...await this.archived(), ...own].filter((instant) => isCommit(instant) && instant.time < this.start && (until === undefined || instant.time <= until))
+      .map((instant) => [instant.time, instant]));
+    yield* [...older.values()].sort(compareInstants).reverse();
   }
 
   /** The last time that the timeline knows. New instants have to be later. */

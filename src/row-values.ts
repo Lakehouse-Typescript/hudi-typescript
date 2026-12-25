@@ -56,7 +56,6 @@ export function valueReader(type: HudiType): Convert {
     }
     case 'struct': {
       const steps = type.fields.map(({ name, type: own }) => [name, valueReader(own)] as const);
-      if (steps.every(([, read]) => read === same)) {return same;}
       return (value) => {
         const result: Row = {};
         for (const [name, read] of steps) {

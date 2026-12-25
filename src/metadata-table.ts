@@ -76,9 +76,10 @@ function pick(left: StatValue | null, right: StatValue | null, stats: ColumnStat
 
 function combineStats(older: ColumnStats, newer: ColumnStats): ColumnStats {
   if (newer.deleted || older.deleted || newer.tight) {return newer;}
+  const isKnown = [older, newer].every(({ min, max, values, nulls }) => min || max || values <= nulls);
   return {
     ...newer,
-    min: pick(older.min, newer.min, newer, 1), max: pick(older.max, newer.max, newer, -1),
+    min: isKnown ? pick(older.min, newer.min, newer, 1) : null, max: isKnown ? pick(older.max, newer.max, newer, -1) : null,
     values: older.values + newer.values, nulls: older.nulls + newer.nulls,
     size: older.size + newer.size, plainSize: older.plainSize + newer.plainSize,
   };
