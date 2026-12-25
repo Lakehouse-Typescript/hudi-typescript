@@ -79,7 +79,11 @@ function mergeProperties(version: number, ordering: readonly string[], custom: b
 }
 
 /** @internal The form that statistics of a table have. */
-export function statsVersion(config: TableConfig): StatsVersion {return config.version >= 9 ? 2 : 1;}
+export function statsVersion({ version }: TableConfig, definitions?: IndexDefinitions): StatsVersion {
+  // A table keeps the version of its statistics when Hudi upgrades it.
+  const own = definitions && (definitions.get(MetadataPartition.columnStats) ?? definitions.get(MetadataPartition.partitionStats))?.version;
+  return own === undefined ? version >= 9 ? 2 : 1 : own === 'V1' ? 1 : 2;
+}
 
 /** The partitions of the metadata table that a new table starts with. */
 function metadataPartitions(options: CreateTableOptions, given: ReadonlyMap<string, string>, partitioned: boolean): string[] {

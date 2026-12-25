@@ -26,14 +26,15 @@ export function indexedColumn({ name, sourceFields: [column, ...others] }: Index
   return column;
 }
 
-function parseDefinition(name: string, value: unknown): IndexDefinition {
+/** Hudi 1.0 left out the version, which was the first one then. */
+function parseDefinition(name: string, value: unknown, tableVersion: number): IndexDefinition {
   if (!isRecord(value)) {throw corrupt(`The definition of the index ${name} is invalid`);}
   const { indexType, indexFunction, sourceFields, indexOptions, version } = value;
   return {
     name, type: String(indexType ?? ''), function: String(indexFunction ?? ''),
     sourceFields: Array.isArray(sourceFields) ? sourceFields.map(String) : [],
     options: isRecord(indexOptions) ? Object.fromEntries(Object.entries(indexOptions).map(([key, item]) => [key, String(item)])) : {},
-    ...(typeof version === 'string' && { version }),
+    ...(typeof version === 'string' ? { version } : tableVersion < 9 && { version: 'V1' }),
   };
 }
 
@@ -46,7 +47,7 @@ export class IndexDefinitions {
     if (!bytes || bytes.length === 0) {return new IndexDefinitions();}
     const root = parseJson(bytes);
     const entries = isRecord(root) && isRecord(root.indexDefinitions) ? Object.entries(root.indexDefinitions) : [];
-    return new IndexDefinitions(new Map(entries.map(([name, value]) => [name, parseDefinition(name, value)])));
+    return new IndexDefinitions(new Map(entries.map(([name, value]) => [name, parseDefinition(name, value, config.version)])));
   }
 
   get(name: string): IndexDefinition | undefined {return this.definitions.get(name);}

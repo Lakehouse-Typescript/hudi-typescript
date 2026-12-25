@@ -169,7 +169,7 @@ export class IndexBuilder {
 
   private async columnStats(source: IndexSource, files: ReadonlyMap<string, readonly DataFile[]>): Promise<Map<string, MetadataRecord>> {
     const fields = this.fields(source);
-    const version = statsVersion(source.settings.config);
+    const version = statsVersion(source.settings.config, source.definitions);
     const all = [...files.values()].flat().filter((file) => !(file.kind === 'log' && file.cdc));
     const records = new Map<string, MetadataRecord>();
     await mapParallel(all, 8, async (file) => {
@@ -184,7 +184,7 @@ export class IndexBuilder {
 
   private async partitionStats(source: IndexSource): Promise<Map<string, MetadataRecord>> {
     const fields = this.fields(source);
-    const version = statsVersion(source.settings.config);
+    const version = statsVersion(source.settings.config, source.definitions);
     const totals = new Map<string, (ColumnSummary | undefined)[]>();
     await mapParallel(await source.now.slices({ signal: this.signal }), 8, async (slice) => {
       const { partition } = slice;

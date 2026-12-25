@@ -38,7 +38,7 @@ export function checkIndexes(config: TableConfig): void {
 /** @internal The columns that a table keeps statistics of. */
 export function statisticsFields(config: TableConfig, schema: HudiStruct, definitions: IndexDefinitions, settings: Settings): HudiField[] {
   if (!config.writtenMetadataPartitions.includes(MetadataPartition.columnStats)) {return [];}
-  const version = statsVersion(config);
+  const version = statsVersion(config, definitions);
   const definition = definitions.get(MetadataPartition.columnStats);
   const names = definition && definition.sourceFields.length > 0 ? definition.sourceFields : columnsToIndex(schema, config.metaFields, version, settings.get);
   return indexedFields(schema, names, version);
@@ -50,7 +50,7 @@ export function withSchema(
 ): IndexDefinitions {
   const definition = definitions.get(MetadataPartition.columnStats);
   if (!definition) {return definitions;}
-  const version = statsVersion(config);
+  const version = statsVersion(config, definitions);
   const isOld = new Set(before.fields.map(({ name }) => name));
   const added = columnsToIndex(schema, false, version, settings.get).filter((name) => !isOld.has(name));
   const renamed = new Map(moved.flatMap(({ field, source }) => source ? [[source.name, field.name] as const] : []));
@@ -85,7 +85,7 @@ export async function indexChanges(update: IndexUpdate): Promise<IndexChanges[]>
   if (metadata.has(MetadataPartition.columnStats)) {changes.push({ partition: MetadataPartition.columnStats, records: columnRecords(update) });}
   if (metadata.has(MetadataPartition.partitionStats)) {
     const source: PartitionSource = {
-      fields: update.fields, version: statsVersion(config), summaryOf: (file, field) => summaryOf(file, field, update.sourceOf(field)), keyOf: partitionStatsKey,
+      fields: update.fields, version: statsVersion(config, update.definitions), summaryOf: (file, field) => summaryOf(file, field, update.sourceOf(field)), keyOf: partitionStatsKey,
       storedStats: (files, columns) => now.statistics(metadata, files, columns),
       former: hasChangedTypes(now, update.fields) ? (partitions, columns) => metadata.partitionStats(partitions, columns) : undefined,
     };
@@ -149,8 +149,8 @@ function summaryOf({ columns, stat }: WrittenFile, { type }: HudiField, source: 
   return stat.logFiles ? undefined : { min: undefined, max: undefined, values: 0, nulls: 0, bytes: 0, uncompressedBytes: 0 };
 }
 
-function columnRecords({ draft, fields, now, sourceOf }: IndexUpdate): Map<string, MetadataRecord> {
-  const version = statsVersion(now.config);
+function columnRecords({ draft, fields, now, sourceOf, definitions }: IndexUpdate): Map<string, MetadataRecord> {
+  const version = statsVersion(now.config, definitions);
   const records = new Map<string, MetadataRecord>();
   for (const file of draft.files) {
     const { partitionPath } = file.stat;
