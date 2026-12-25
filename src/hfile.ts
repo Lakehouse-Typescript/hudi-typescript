@@ -4,13 +4,13 @@ import type { BloomFilter } from './bloom-filter.js';
 import { compareBytes, decodeUtf8, encodeUtf8, writeUtf8 } from './bytes.js';
 import { corrupt, type HudiError, invalid, UnsupportedHudiFeatureError } from './errors.js';
 
-/** @internal Random access to the bytes of an HFile. `end` is exclusive. */
+/** Random access to the bytes of an HFile. `end` is exclusive. */
 export interface HFileSource {
   readonly size: number;
   read(start: number, end: number): Promise<Uint8Array>;
 }
 
-/** @internal One record. `value` may share memory with the block it was read from. */
+/** One record. `value` may share memory with the block it was read from. */
 export interface HFileEntry {
   readonly key: string;
   readonly value: Uint8Array;

@@ -1,0 +1,393 @@
+import { Buffer } from 'node:buffer';
+import { parquetFooter, parquetReadChunks, parquetReadLayout, parquetSchema, variantShredded } from 'parquet-typescript/internal';
+import type { parquetTypes } from 'parquet-typescript/internal';
+import { corrupt, HudiError, UnsupportedHudiFeatureError } from './errors.js';
+import { storedField } from './schema.js';
+import type { HudiField, HudiStruct, HudiType } from './schema.js';
+import type { HudiStorage } from './storage.js';
+import { decodeUnscaled, defaultValue, floorDiv, requireConverter, same } from './values.js';
+import type { Convert } from './values.js';
+
+type SchemaElement = parquetTypes.SchemaElement;
+type SchemaTree = parquetTypes.SchemaTree;
+type FileMetaData = parquetTypes.FileMetaData;
+type ColumnData = parquetTypes.ColumnData;
+
+/** @internal One column of a batch: an array or typed array with null for missing values. */
+export type ColumnVector = ArrayLike<unknown>;
+
+/** @internal Random access to the bytes of one file. */
+export interface ByteSource {
+  readonly size: number;
+  read(start: number, end: number): Promise<Uint8Array>;
+}
+
+/** @internal */
+export function bytesSource(bytes: Uint8Array): ByteSource {
+  return { size: bytes.length, read: async (start, end) => bytes.subarray(start, end) };
+}
+
+const wholeFileBytes = 1 << 20;
+const footerBytes = 256 << 10;
+
+/** @internal Reads a stored file in ranges, or at once when it is small. */
+export function storageSource(storage: HudiStorage, key: string, size: number, signal?: AbortSignal): ByteSource {
+  let whole: Promise<Uint8Array> | undefined;
+  return {
+    size,
+    async read(start, end) {
+      if (size <= wholeFileBytes) {
+        whole ??= storage.read(key, undefined, signal);
+        const bytes = await whole;
+        if (bytes.length !== size) {throw new HudiError('IO_FAILURE', `${key} has ${bytes.length} bytes instead of ${size}`);}
+        return bytes.subarray(start, end);
+      }
+      const bytes = await storage.read(key, { start, end }, signal);
+      if (bytes.length !== end - start) {throw new HudiError('IO_FAILURE', `Incomplete read of ${key}`);}
+      return bytes;
+    },
+  };
+}
+
+function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
+  if (bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength && bytes.buffer instanceof ArrayBuffer) {return bytes.buffer;}
+  return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
+}
+
+/** @internal */
+export interface RowGroupInfo {
+  readonly index: number;
+  readonly start: number;
+  readonly rows: number;
+}
+
+const limits = { parquetStoredPageBytes: 1 << 30, parquetDecodedPageBytes: 1 << 30, parquetPageValues: 1 << 28 } as const;
+const stringLogical = new Set(['STRING', 'ENUM', 'JSON']);
+const stringConverted = new Set(['UTF8', 'ENUM', 'JSON']);
+
+function isString({ converted_type: converted, logical_type: logical }: SchemaElement): boolean {
+  return logical ? stringLogical.has(logical.type) : converted !== undefined && stringConverted.has(converted);
+}
+
+/** Keeps only the annotations that decide how bytes and lists decode, so every other value comes back as stored. */
+function physicalElement(element: SchemaElement): SchemaElement {
+  const { converted_type: converted, logical_type: logical, ...rest } = element;
+  if (element.type === 'BYTE_ARRAY' && isString(element)) {return { ...rest, converted_type: 'UTF8' };}
+  if (element.type === undefined && (converted === 'LIST' || logical?.type === 'LIST')) {return { ...rest, converted_type: 'LIST' };}
+  return rest;
+}
+
+interface Bound {
+  readonly type: HudiType;
+  /** Turns a decoded value into the package's own form. Never sees null. */
+  readonly read: Convert;
+}
+
+const byteArrays = new Set(['BYTE_ARRAY', 'FIXED_LEN_BYTE_ARRAY']);
+
+function decimalOf({ logical_type: logical, converted_type: converted, precision, scale }: SchemaElement) {
+  if (logical?.type === 'DECIMAL') {return { precision: logical.precision, scale: logical.scale };}
+  return converted === 'DECIMAL' ? { precision: precision ?? 0, scale: scale ?? 0 } : undefined;
+}
+
+const nanosToMicros: Convert = (value) => floorDiv(value as bigint, 1000n);
+
+function bindTimestamp(element: SchemaElement): Bound | undefined {
+  const { logical_type: logical, converted_type: converted } = element;
+  if (logical?.type === 'TIMESTAMP') {
+    const local = !logical.isAdjustedToUTC;
+    if (logical.unit === 'MILLIS') {return { type: local ? 'timestamp_ntz_millis' : 'timestamp_millis', read: same };}
+    return { type: local ? 'timestamp_ntz' : 'timestamp', read: logical.unit === 'NANOS' ? nanosToMicros : same };
+  }
+  if (converted === 'TIMESTAMP_MILLIS') {return { type: 'timestamp_millis', read: same };}
+  if (converted === 'TIMESTAMP_MICROS') {return { type: 'timestamp', read: same };}
+  if (logical?.type === 'TIME' || converted === 'TIME_MICROS') {
+    return { type: 'time_micros', read: logical?.type === 'TIME' && logical.unit === 'NANOS' ? nanosToMicros : same };
+  }
+  return undefined;
+}
+
+function bindPrimitive(element: SchemaElement): Bound {
+  const { type, logical_type: logical, converted_type: converted } = element;
+  const decimal = decimalOf(element);
+  if (decimal) {
+    const read: Convert = byteArrays.has(type ?? '') ? (value) => decodeUnscaled(value as Uint8Array) : (value) => BigInt(value as number | bigint);
+    return { type: { type: 'decimal', ...decimal, ...(type === 'FIXED_LEN_BYTE_ARRAY' && element.type_length !== undefined && { size: element.type_length }) }, read };
+  }
+  switch (type) {
+    case 'BOOLEAN': return { type: 'boolean', read: same };
+    case 'INT32':
+      if (logical?.type === 'DATE' || converted === 'DATE') {return { type: 'date', read: same };}
+      if (logical?.type === 'TIME' || converted === 'TIME_MILLIS') {return { type: 'time_millis', read: same };}
+      return { type: 'int', read: same };
+    case 'INT64': return bindTimestamp(element) ?? { type: 'long', read: same };
+    case 'INT96': return { type: 'timestamp', read: nanosToMicros };
+    case 'FLOAT': return { type: 'float', read: same };
+    case 'DOUBLE': return { type: 'double', read: same };
+    case 'BYTE_ARRAY': return { type: isString(element) ? 'string' : 'binary', read: same };
+    case 'FIXED_LEN_BYTE_ARRAY': return { type: { type: 'fixed', size: element.type_length ?? 0 }, read: same };
+    default: throw corrupt(`Parquet column ${element.name} has no type`);
+  }
+}
+
+function isNullable({ repetition_type: repetition }: SchemaElement): boolean {
+  return repetition !== 'REQUIRED';
+}
+
+function bindFields(children: readonly SchemaTree[]): { fields: HudiField[]; read: Convert } {
+  const parts = children.map((child) => ({ name: child.element.name, nullable: isNullable(child.element), ...bind(child) }));
+  const fields = parts.map(({ name, nullable, type }) => ({ name, nullable, type }));
+  if (parts.every(({ read }) => read === same)) {return { fields, read: same };}
+  return {
+    fields,
+    read: (value) => {
+      const result: Record<string, unknown> = {};
+      for (const { name, read } of parts) {
+        const item = (value as Record<string, unknown>)[name];
+        result[name] = item === null || item === undefined ? null : read(item);
+      }
+      return result;
+    },
+  };
+}
+
+function bindList(element: SchemaTree): Bound {
+  // Older writers repeat the element itself instead of a group around it.
+  const repeated = element.element.repetition_type === 'REPEATED';
+  const item = repeated && element.element.type !== undefined ? bindPrimitive(element.element) : bind(element);
+  const type: HudiType = { type: 'array', element: item.type, elementNullable: isNullable(element.element) && !repeated };
+  if (item.read === same) {return { type, read: same };}
+  return { type, read: (value) => (value as unknown[]).map((entry) => entry === null || entry === undefined ? null : item.read(entry)) };
+}
+
+function bindMap(node: SchemaTree): Bound {
+  const entries = node.children[0];
+  const [key, value] = entries?.children ?? [];
+  if (!entries || !key || !value) {throw corrupt(`Parquet map ${node.element.name} has no key and value`);}
+  const item = bind(value);
+  const { name: entriesName } = entries.element;
+  const { name: keyName } = key.element;
+  const { name: valueName } = value.element;
+  return {
+    type: { type: 'map', value: item.type, valueNullable: isNullable(value.element) },
+    read: (stored) => {
+      const result = new Map<string, unknown>();
+      for (const entry of ((stored as Record<string, unknown>)[entriesName] ?? []) as Record<string, unknown>[]) {
+        const raw = entry[valueName];
+        result.set(String(entry[keyName]), raw === null || raw === undefined ? null : item.read(raw));
+      }
+      return result;
+    },
+  };
+}
+
+function isVariant(node: SchemaTree): boolean {
+  return node.element.logical_type?.type === 'VARIANT';
+}
+
+function bindVariant(node: SchemaTree): Bound {
+  const aliases = parquetReadLayout.parquetAliases(node);
+  return {
+    type: 'variant',
+    read: (value) => {
+      const { metadata, value: bytes } = variantShredded.parquetVariant(node, value, aliases);
+      return { metadata, value: bytes };
+    },
+  };
+}
+
+function bind(node: SchemaTree): Bound {
+  const { element, children } = node;
+  if (element.type !== undefined) {
+    if (element.repetition_type === 'REPEATED') {
+      const item = bindPrimitive(element);
+      return { type: { type: 'array', element: item.type, elementNullable: false }, read: (value) => (value as unknown[]).map(item.read) };
+    }
+    return bindPrimitive(element);
+  }
+  if (isVariant(node)) {return bindVariant(node);}
+  const { converted_type: converted, logical_type: logical } = element;
+  if (converted === 'LIST' || logical?.type === 'LIST') {
+    const item = parquetSchema.parquetListElement(node);
+    if (!item) {throw corrupt(`Parquet list ${element.name} has no element`);}
+    return bindList(item);
+  }
+  if (converted === 'MAP' || converted === 'MAP_KEY_VALUE' || logical?.type === 'MAP') {return bindMap(node);}
+  const { fields, read } = bindFields(children);
+  return { type: { type: 'struct', fields }, read };
+}
+
+/** Makes one vector of a column's pages. */
+function joinChunks(chunks: readonly ColumnData[] | undefined, rows: number, column: string): ColumnVector {
+  const parts = (chunks ?? []).map(({ rowStart, rowEnd, columnData }) => {
+    if (!Array.isArray(columnData) && !ArrayBuffer.isView(columnData)) {
+      throw new UnsupportedHudiFeatureError(`Column ${column} came back in an unknown form`);
+    }
+    return { rowStart, rowEnd, values: columnData as unknown as ColumnVector };
+  });
+  const [first] = parts;
+  if (first && parts.length === 1 && first.rowStart === 0 && first.rowEnd === rows && first.values.length === rows) {return first.values;}
+  parts.sort((left, right) => left.rowStart - right.rowStart);
+  let next = 0;
+  const wide = parts.every(({ values }) => values instanceof BigInt64Array);
+  const result: unknown[] | BigInt64Array = wide ? new BigInt64Array(rows) : Array<unknown>(rows);
+  for (const { rowStart, rowEnd, values } of parts) {
+    if (rowStart !== next || values.length !== rowEnd - rowStart) {throw corrupt(`Column ${column} has gaps`);}
+    next = rowEnd;
+    if (wide) {(result as BigInt64Array).set(values as BigInt64Array, rowStart); continue;}
+    for (let index = 0; index < values.length; index++) {(result as unknown[])[rowStart + index] = values[index];}
+  }
+  if (next !== rows) {throw corrupt(`Column ${column} has ${next} rows instead of ${rows}`);}
+  return result as ColumnVector;
+}
+
+/** @internal An array that repeats one value, for columns a file does not have. */
+export function constantVector(value: unknown, length: number): ColumnVector {
+  return Array<unknown>(length).fill(value);
+}
+
+/** Bytes that a row group's columns occupy, joined where the gaps between them are small. */
+function plannedRanges(metadata: FileMetaData, group: number, names: ReadonlySet<string>): [number, number][] {
+  const ranges: [number, number][] = [];
+  for (const { meta_data: column } of metadata.row_groups[group]?.columns ?? []) {
+    if (!column || !names.has(column.path_in_schema[0] ?? '')) {continue;}
+    const { dictionary_page_offset: dictionary, data_page_offset: data } = column;
+    const start = Number(dictionary !== undefined && dictionary > 0n && dictionary < data ? dictionary : data);
+    ranges.push([start, start + Number(column.total_compressed_size)]);
+  }
+  ranges.sort((left, right) => left[0] - right[0]);
+  const joined: [number, number][] = [];
+  for (const [start, end] of ranges) {
+    const last = joined.at(-1);
+    if (last && start - last[1] <= 64 << 10 && end - last[0] <= 64 << 20) {last[1] = Math.max(last[1], end);}
+    else {joined.push([start, end]);}
+  }
+  return joined;
+}
+
+/** @internal An opened Parquet file. */
+export class ParquetFile {
+  /** What the file holds, taken from its physical schema. */
+  readonly schema: HudiStruct;
+  readonly rows: number;
+  readonly groups: readonly RowGroupInfo[];
+  private readonly bound = new Map<string, Bound>();
+  private readonly physical: FileMetaData;
+
+  private constructor(private readonly source: ByteSource, readonly metadata: FileMetaData, private readonly footerStart: number) {
+    const tree = parquetSchema.parquetSchema({ schema: metadata.schema });
+    const fields: HudiField[] = [];
+    for (const child of tree.children) {
+      const part = bind(child);
+      this.bound.set(child.element.name, part);
+      fields.push({ name: child.element.name, type: part.type, nullable: isNullable(child.element) });
+    }
+    this.schema = { type: 'struct', fields };
+    this.physical = { ...metadata, schema: metadata.schema.map(physicalElement) };
+    let start = 0;
+    this.groups = metadata.row_groups.map((group, index) => {
+      const rows = Number(group.num_rows);
+      const info = { index, start, rows };
+      start += rows;
+      return info;
+    });
+    this.rows = start;
+    if (BigInt(start) !== metadata.num_rows) {throw corrupt('A Parquet file has row groups that do not add up to its row count');}
+  }
+
+  static async open(source: ByteSource): Promise<ParquetFile> {
+    const footer = await parquetFooter.readParquetFooter({
+      size: source.size,
+      async read(offset: number, length: number) {
+        const bytes = await source.read(offset, offset + length);
+        return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      },
+    }, undefined, footerBytes, true, true, 1 << 30);
+    const metadata = parquetFooter.parseParquetFooter(
+      footer.start >= footer.suffixOffset
+        ? footer.suffix.subarray(footer.start - footer.suffixOffset, -8)
+        : await source.read(footer.start, source.size - 8),
+      false, 1 << 30,
+    ).metadata;
+    return new ParquetFile(source, metadata, footer.start);
+  }
+
+  /** A value of the footer's key-value metadata. */
+  property(key: string): string | undefined {
+    return this.metadata.key_value_metadata?.find((entry) => entry.key === key)?.value;
+  }
+
+  /** Reads the wanted columns of one row group. Columns the file does not have get their default. */
+  async readGroup(group: RowGroupInfo, wanted: readonly HudiField[], signal?: AbortSignal): Promise<ColumnVector[]> {
+    const names = new Set(wanted.flatMap((field) => storedField(this.schema, field)?.name ?? []));
+    const decoded = names.size > 0 && group.rows > 0 ? await this.decode(group, names, signal) : new Map<string, ColumnData[]>();
+    const vectors = new Map<string, ColumnVector>();
+    return wanted.map((field) => {
+      const stored = storedField(this.schema, field)?.name;
+      const part = stored === undefined ? undefined : this.bound.get(stored);
+      if (stored === undefined || !part) {return constantVector(defaultValue(field.default, field.type), group.rows);}
+      let raw = vectors.get(stored);
+      if (!raw) {
+        raw = group.rows === 0 ? [] : joinChunks(decoded.get(stored), group.rows, stored);
+        vectors.set(stored, raw);
+      }
+      return convertVector(raw, part.read, requireConverter(part.type, field.type, field.name));
+    });
+  }
+
+  private async decode(group: RowGroupInfo, names: ReadonlySet<string>, signal?: AbortSignal): Promise<Map<string, ColumnData[]>> {
+    const { source, physical } = this;
+    const parts = await Promise.all(plannedRanges(physical, group.index, names).map(async ([start, end]) => {
+      const bytes = await source.read(start, Math.min(end, this.footerStart));
+      return { start, end: start + bytes.length, bytes };
+    }));
+    signal?.throwIfAborted();
+    const [root, ...elements] = physical.schema;
+    const schema = selectElements(root as SchemaElement, elements, names);
+    const stored = physical.row_groups[group.index] as parquetTypes.RowGroup;
+    const columns = stored.columns.filter((column) => names.has(column.meta_data?.path_in_schema[0] ?? ''));
+    return parquetReadChunks.readParquetChunks({
+      file: {
+        byteLength: source.size,
+        slice(start: number, end = source.size) {
+          const part = parts.find((candidate) => candidate.start <= start && end <= candidate.end);
+          return part
+            ? toArrayBuffer(part.bytes.subarray(start - part.start, end - part.start))
+            : source.read(start, end).then(toArrayBuffer);
+        },
+      },
+      metadata: { ...physical, schema, row_groups: [{ ...stored, columns }], num_rows: stored.num_rows },
+      columns: [...names],
+      readLimits: limits,
+      ...(signal && { signal }),
+    });
+  }
+}
+
+function selectElements(root: SchemaElement, elements: readonly SchemaElement[], names: ReadonlySet<string>): SchemaElement[] {
+  const result: SchemaElement[] = [];
+  let count = 0;
+  let cursor = 0;
+  while (cursor < elements.length) {
+    const start = cursor;
+    let pending = 1;
+    while (pending > 0 && cursor < elements.length) {pending += (elements[cursor++]?.num_children ?? 0) - 1;}
+    if (names.has(elements[start]?.name ?? '')) {
+      result.push(...elements.slice(start, cursor));
+      count++;
+    }
+  }
+  return [{ ...root, num_children: count }, ...result];
+}
+
+function convertVector(values: ColumnVector, read: Convert, convert: Convert): ColumnVector {
+  if (read === same && convert === same) {return values;}
+  const result: unknown[] = Array(values.length);
+  for (let index = 0; index < values.length; index++) {
+    const value = values[index];
+    if (value === null || value === undefined) {result[index] = null; continue;}
+    const own = read === same ? value : read(value);
+    result[index] = convert === same ? own : convert(own);
+  }
+  return result;
+}
