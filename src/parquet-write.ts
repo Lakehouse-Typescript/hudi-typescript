@@ -273,8 +273,17 @@ export class ParquetFileWriter {
     for (const { field, summary } of this.columns) {
       if (summary) {columns.set(field.name, summary);}
     }
-    return { bytes: this.output.getBytes(), rows: this.written, columns };
+    const bytes = this.output.getBytes();
+    if (this.written === 0) {typeEmptyRowGroups(bytes);}
+    return { bytes, rows: this.written, columns };
   }
+}
+
+/** Declares the empty list of row groups in a footer as a list of structs. The Parquet library of Rust refuses files that say anything else there. */
+function typeEmptyRowGroups(bytes: Uint8Array): void {
+  // No rows, as the field `num_rows`, then the field `row_groups` with an empty list of bytes.
+  const at = bytes.findIndex((byte, i) => byte === 0x16 && bytes[i + 1] === 0 && bytes[i + 2] === 0x19 && bytes[i + 3] === 0x03);
+  if (at >= 0) {bytes[at + 3] = 0x0c;}
 }
 
 function slice(values: ColumnVector, start: number, end: number): ColumnVector {

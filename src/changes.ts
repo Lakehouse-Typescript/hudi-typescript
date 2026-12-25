@@ -1,8 +1,10 @@
 import { compileRecordDecoder } from './avro-binary.js';
+import { openBaseFile } from './base-file.js';
 import { commitMetadata } from './commit-metadata.js';
 import type { WriteStat } from './commit-metadata.js';
 import { parseDataFile } from './file-names.js';
 import type { LogFile } from './file-names.js';
+import type { FileSlice } from './file-view.js';
 import type { StoredInstant } from './instant.js';
 import { blockSchema, decodeAvroRows, readLogBlocks } from './log-format.js';
 import { storageSource } from './parquet-read.js';
@@ -56,10 +58,6 @@ interface GroupWork {
   readonly stats: readonly WriteStat[];
 }
 
-const mayDelete = ({ replaced, stats }: GroupWork): boolean =>
-  // Rows in log files can turn into deletes when they are merged.
-  replaced || stats.some(({ numDeletes, path }) => numDeletes > 0 || path.includes('.log.'));
-
 const justBefore = (instant: string): string => String(BigInt(instant) - 1n).padStart(instant.length, '0');
 
 /** Rows before and after one commit, for the file groups it wrote. */
@@ -90,8 +88,27 @@ class CommitChanges {
     this.commitSlot = columns.findIndex(({ name }) => name === COMMIT_TIME_FIELD);
   }
 
-  private async* rows(snapshot: Snapshot, { partition, fileId }: GroupWork): AsyncGenerator<Batch, void, undefined> {
-    const slices = await snapshot.slices({ groups: new Map([[partition, new Set([fileId])]]), signal: this.signal });
+  private slices(snapshot: Snapshot, { partition, fileId }: GroupWork): Promise<FileSlice[]> {
+    return snapshot.slices({ groups: new Map([[partition, new Set([fileId])]]), signal: this.signal });
+  }
+
+  /** Whether the group may have less rows than before. */
+  async mayDelete(work: GroupWork): Promise<boolean> {
+    const { replaced, stats } = work;
+    // Rows in log files can turn into deletes when they are merged.
+    if (replaced || stats.some(({ numDeletes, path }) => numDeletes > 0 || path.includes('.log.'))) {return true;}
+    if (stats.every(({ prevCommit = 'null' }) => prevCommit === 'null')) {return false;}
+    // Some writers do not count the rows that they moved to another partition.
+    let left = stats.reduce((sum, { numWrites, numInserts }) => sum + numWrites - numInserts, 0);
+    for (const { base, logs } of await this.slices(this.before, work)) {
+      if (!base || logs.length > 0) {return true;}
+      left -= (await openBaseFile(this.snapshot.storage, base, { signal: this.signal })).rows;
+    }
+    return left !== 0;
+  }
+
+  private async* rows(snapshot: Snapshot, work: GroupWork): AsyncGenerator<Batch, void, undefined> {
+    const slices = await this.slices(snapshot, work);
     const reader = sliceReader(snapshot, this.columns, { merge: this.merge, signal: this.signal });
     for (const slice of slices) {yield* reader.read(slice);}
   }
@@ -215,7 +232,7 @@ export async function* readChanges(
     for (const group of work) {
       const logged = await reader.logged(group);
       if (logged) {logs.set(group, true);}
-      if (!logged && !mayDelete(group)) {continue;}
+      if (!logged && !await reader.mayDelete(group)) {continue;}
       for await (const change of logged ?? reader.deletes(group)) {if (!change[1]) {yield emit(change);}}
     }
     for (const group of work) {

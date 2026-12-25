@@ -35,7 +35,9 @@ export async function listPartitions(storage: HudiStorage, signal?: AbortSignal)
     const found = await mapParallel(pending, 32, async (folder) => ({ folder, entries: await storage.list(folder, signal) }));
     pending = [];
     for (const { folder, entries } of found) {
-      if (entries.some(({ name, directory }) => !directory && name.startsWith(markerFile))) {partitions.push(folder); continue;}
+      // Not every writer marks the folder of a table without partitions.
+      const isPartition = entries.some(({ name, size, directory }) => !directory && (name.startsWith(markerFile) || folder === '' && parseDataFile(folder, name, size)));
+      if (isPartition) {partitions.push(folder); continue;}
       for (const { name, directory } of entries) {
         if (directory && name !== '.hoodie') {pending.push(folder === '' ? name : `${folder}/${name}`);}
       }
