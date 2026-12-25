@@ -1,5 +1,7 @@
 import { invalid } from './errors.js';
 import { parseFilter } from './filter-parser.js';
+import { columnFunction, resultKey } from './functions.js';
+import type { ColumnFunction, FunctionName } from './functions.js';
 import { columnPath, comparator, valueAt } from './ordering.js';
 import type { ColumnPath, Compare } from './ordering.js';
 import type { ColumnVector } from './parquet-read.js';
@@ -14,7 +16,14 @@ type Comparison = 'eq' | 'neq' | 'lt' | 'lte' | 'gt' | 'gte';
 /** The column names of a row type, for conditions. A dot reaches into a struct: `address.city`. */
 type ColumnName<RowType extends object> = Extract<keyof RowType, string> | `${Extract<keyof RowType, string>}.${string}`;
 
-export type ColumnCondition<RowType extends object = Row> = { readonly column: ColumnName<RowType> } & (
+/** A function to call on a column before it is compared, such as `{ function: 'lower' }`. It works as in Spark, with times in UTC. */
+interface FunctionCall {
+  readonly function?: FunctionName;
+  /** The other arguments of the function, by name: `{ pos: 1, len: 3 }`. */
+  readonly options?: Readonly<Record<string, string | number>>;
+}
+
+export type ColumnCondition<RowType extends object = Row> = { readonly column: ColumnName<RowType> } & FunctionCall & (
   | { readonly op: Comparison; readonly value: unknown }
   | { readonly op: 'in' | 'not-in'; readonly values: readonly unknown[] }
   | { readonly op: 'starts-with' | 'not-starts-with'; readonly value: string }
@@ -45,15 +54,36 @@ export interface ValueRange {
   readonly nulls: boolean;
   /** False when every value is null. */
   readonly values: boolean;
+  /** False only for a value that is not there. */
+  readonly mightHave?: ((value: unknown) => boolean) | undefined;
 }
 
 /** @internal Undefined for columns without statistics. */
 export type RangeOf = (column: string, type: HudiType) => ValueRange | undefined;
 
+/** @internal What is known about the results of a function, by its {@link resultKey}. */
+export type ResultRangeOf = (key: string, type: HudiType) => ValueRange | undefined;
+
+interface Ranges {
+  readonly columns: RangeOf;
+  readonly results: ResultRangeOf | undefined;
+}
+
+/** What a condition tests: a column, or what a function makes of it. */
+interface Operand {
+  readonly column: string;
+  /** What messages call it. */
+  readonly name: string;
+  readonly path: ColumnPath;
+  /** The type of the values that are compared. */
+  readonly type: HudiType;
+  readonly call?: ColumnFunction & { readonly key: string };
+}
+
 interface Bound {
   bind(columns: readonly ColumnVector[]): Test;
   /** The outcomes that rows with these values can have, as a set of the bits below. */
-  outcomes(rangeOf: RangeOf): number;
+  outcomes(ranges: Ranges): number;
 }
 
 const TRUE = 1;
@@ -83,7 +113,7 @@ function bindGroup(children: readonly Bound[], all: boolean): Bound {
         return result;
       };
     },
-    outcomes: (rangeOf) => children.reduce((result, child) => combine(result, child.outcomes(rangeOf), neutral, decisive), neutral),
+    outcomes: (ranges) => children.reduce((result, child) => combine(result, child.outcomes(ranges), neutral, decisive), neutral),
   };
 }
 
@@ -96,8 +126,8 @@ function negate(child: Bound): Bound {
         return match === null ? null : !match;
       };
     },
-    outcomes(rangeOf) {
-      const found = child.outcomes(rangeOf);
+    outcomes(ranges) {
+      const found = child.outcomes(ranges);
       return (found & TRUE ? FALSE : 0) | (found & FALSE ? TRUE : 0) | found & UNKNOWN;
     },
   };
@@ -105,25 +135,38 @@ function negate(child: Bound): Bound {
 
 type RangeOutcomes = (range: ValueRange) => number;
 
-/** A test of one column. Null gives `onNull`, anything else goes through `match`. */
-function columnTest(name: string, path: ColumnPath, match: (value: unknown) => Match, onNull: Match, range: RangeOutcomes): Bound {
+function rangeOf({ column, path, type, call }: Operand, { columns, results }: Ranges): ValueRange | undefined {
+  const own = call && results?.(call.key, type);
+  if (own) {return own;}
+  const known = columns(column, path.type);
+  if (!known || !call) {return known;}
+  if (!known.values) {return { nulls: true, values: false };}
+  const { min, max, nulls } = known;
+  if (min === undefined || max === undefined) {return undefined;}
+  const isOneValue = !floats.has(kindOf(path.type)) && comparator(path.type)(min, max) === 0;
+  if (!isOneValue && !call.isMonotonic) {return undefined;}
+  const [low, high] = [call.apply(min), call.apply(max)];
+  return low === null || high === null ? { nulls: true, values: false } : { min: low, max: high, nulls, values: true };
+}
+
+/** A test of an operand. Null gives `onNull`, anything else goes through `match`. */
+function operandTest(operand: Operand, match: (value: unknown) => Match, onNull: Match, range: RangeOutcomes): Bound {
+  const { path, call } = operand;
+  const test = (value: unknown): Match => {
+    if (value === null || value === undefined) {return onNull;}
+    if (!call) {return match(value);}
+    const result = call.apply(value);
+    return result === null ? onNull : match(result);
+  };
   return {
     bind(columns) {
       const vector = columns[path.slot] as ColumnVector;
-      if (path.path.length === 0) {
-        return (row) => {
-          const value = vector[row];
-          return value === null || value === undefined ? onNull : match(value);
-        };
-      }
+      if (path.path.length === 0) {return (row) => test(vector[row]);}
       const inner = { ...path, slot: 0 };
-      return (row) => {
-        const value = valueAt([vector[row]], inner);
-        return value === null || value === undefined ? onNull : match(value);
-      };
+      return (row) => test(valueAt([vector[row]], inner));
     },
-    outcomes(rangeOf) {
-      const known = rangeOf(name, path.type);
+    outcomes(ranges) {
+      const known = rangeOf(operand, ranges);
       if (!known) {return ANY;}
       return (known.nulls ? outcome(onNull) : 0) | (known.values ? range(known) : 0);
     },
@@ -161,6 +204,8 @@ const scalars = new Set([
 interface Literal {
   readonly value: unknown;
   readonly compare: Compare;
+  /** The value has more digits than the column can hold, and a scale of its own. */
+  readonly isFiner?: boolean;
 }
 
 const numeric = /^[+-]?(\d+\.?\d*|\.\d+)(e[+-]?\d+)?$/iu;
@@ -179,26 +224,29 @@ function literal(value: unknown, type: HudiType, column: string): Literal {
     const scale = Math.max(type.scale, (mantissa.split('.')[1] ?? '').length - Number(exponent));
     const own = valueWriter({ name: column, type: { type: 'decimal', precision: 1000, scale }, nullable: false })(text);
     if (scale === type.scale) {return { value: own, compare };}
-    return { value: own, compare: (left, right) => compare(rescale(left as bigint, type.scale, scale), right) };
+    return { value: own, compare: (left, right) => compare(rescale(left as bigint, type.scale, scale), right), isFiner: true };
   }
   const input = typeof value === 'string' && wholeNumbers.has(kindOf(type)) && numeric.test(value) ? Number(value) : value;
   return { value: valueWriter({ name: column, type, nullable: false })(input), compare };
 }
 
-function bindComparison(name: string, path: ColumnPath, op: Comparison, input: unknown): Bound {
-  const kind = kindOf(path.type);
+function bindComparison(operand: Operand, op: Comparison, input: unknown): Bound {
+  const { name, type } = operand;
+  const kind = kindOf(type);
   if (wholeNumbers.has(kind) && typeof input === 'number' && !Number.isInteger(input) && Number.isFinite(input)) {
     // No whole number equals 1.5, and every one below it is also below 2.
-    if (op === 'eq' || op === 'neq') {return columnTest(name, path, () => op === 'neq', null, () => op === 'neq' ? TRUE : FALSE);}
-    return bindComparison(name, path, op === 'lt' || op === 'lte' ? 'lt' : 'gte', Math.ceil(input));
+    if (op === 'eq' || op === 'neq') {return operandTest(operand, () => op === 'neq', null, () => op === 'neq' ? TRUE : FALSE);}
+    return bindComparison(operand, op === 'lt' || op === 'lte' ? 'lt' : 'gte', Math.ceil(input));
   }
-  const { value, compare } = literal(input, path.type, name);
-  if (value === null) {return columnTest(name, path, () => null, null, () => UNKNOWN);}
-  return columnTest(name, path, (own) => holds(compare(own, value), op), null, comparisonOutcomes(kind, op, value, compare));
+  const own = literal(input, type, name);
+  const { value, compare } = own;
+  if (value === null) {return operandTest(operand, () => null, null, () => UNKNOWN);}
+  return operandTest(operand, (left) => holds(compare(left, value), op), null, comparisonOutcomes(kind, op, own));
 }
 
-function comparisonOutcomes(kind: string, op: Comparison, value: unknown, compare: Compare): RangeOutcomes {
-  return ({ min, max }) => {
+function comparisonOutcomes(kind: string, op: Comparison, { value, compare, isFiner = false }: Literal): RangeOutcomes {
+  return ({ min, max, mightHave }) => {
+    if ((op === 'eq' || op === 'neq') && !isFiner && mightHave && !mightHave(value)) {return op === 'eq' ? FALSE : TRUE;}
     const low = min === undefined ? -Infinity : compare(min, value);
     // Writers leave NaN out of the statistics, and it is bigger than any other number.
     const high = max === undefined || floats.has(kind) ? Infinity : compare(max, value);
@@ -212,20 +260,22 @@ function comparisonOutcomes(kind: string, op: Comparison, value: unknown, compar
 /** Values that a `Set` finds by themselves. Bytes need a comparison. */
 const hashed = new Set([...scalars].filter((kind) => kind !== 'binary' && kind !== 'fixed'));
 
-function bindMembership(name: string, path: ColumnPath, inputs: readonly unknown[]): Bound {
-  const kind = kindOf(path.type);
+function bindMembership(operand: Operand, inputs: readonly unknown[]): Bound {
+  const { name, type } = operand;
+  const kind = kindOf(type);
   const present = inputs.filter((value) => value !== null && value !== undefined);
   const missing: Match = present.length === inputs.length ? false : null;
   const fits = present.filter((value) => !(wholeNumbers.has(kind) && typeof value === 'number' && !Number.isInteger(value)));
-  const literals = fits.map((value) => literal(value, path.type, name));
-  const compare = floats.has(kind) ? compareFloats : comparator(path.type);
-  const plain = literals.every((item) => item.compare === compare || kind !== 'decimal');
+  const literals = fits.map((value) => literal(value, type, name));
+  const compare = floats.has(kind) ? compareFloats : comparator(type);
+  const plain = literals.every(({ isFiner }) => !isFiner);
   const sorted = literals.map(({ value }) => value).sort(compare);
   const members = hashed.has(kind) && plain ? new Set(sorted) : undefined;
   const match = members ? (value: unknown): Match => members.has(value) || missing
     : (value: unknown): Match => literals.some((item) => item.compare(value, item.value) === 0) || missing;
-  return columnTest(name, path, match, null, ({ min, max }) => {
+  return operandTest(operand, match, null, ({ min, max, mightHave }) => {
     if (!plain) {return TRUE | outcome(missing);}
+    if (mightHave && !sorted.some(mightHave)) {return outcome(missing);}
     let start = 0;
     let end = min === undefined ? 0 : sorted.length;
     while (start < end) {
@@ -251,7 +301,7 @@ function prefixOutcomes(prefix: string, whole: boolean, compare: Compare): Range
   };
 }
 
-function bindLike(name: string, path: ColumnPath, pattern: string): Bound {
+function bindLike(operand: Operand, pattern: string): Bound {
   let source = '';
   let prefix: string | undefined;
   let plain = '';
@@ -268,37 +318,51 @@ function bindLike(name: string, path: ColumnPath, pattern: string): Bound {
   }
   const test = new RegExp(`^(?:${source})$`, 'su');
   const compare = comparator('string');
-  return columnTest(name, path, (value) => test.test(value as string), null,
-    prefix === undefined ? comparisonOutcomes('string', 'eq', plain, compare) : prefixOutcomes(prefix, false, compare));
+  return operandTest(operand, (value) => test.test(value as string), null,
+    prefix === undefined ? comparisonOutcomes('string', 'eq', { value: plain, compare }) : prefixOutcomes(prefix, false, compare));
+}
+
+/** The options of a function as Hudi keeps them. */
+function optionTexts({ options = {} }: FunctionCall): Record<string, string> {
+  return Object.fromEntries(Object.entries(options).map(([key, value]) => [key, String(value)]));
+}
+
+function operandOf(item: ColumnCondition, columns: readonly HudiField[]): Operand {
+  const { column, function: call } = item;
+  const path = columnPath(columns, column);
+  if (!path) {throw invalid(`The table has no column ${JSON.stringify(column)}`);}
+  if (call === undefined) {return { column, name: column, path, type: path.type };}
+  const options = optionTexts(item);
+  const made = columnFunction(call, options, path.type, 'UTC', column);
+  return { column, name: `${call}(${column})`, path, type: made.type, call: { ...made, key: resultKey(column, call, options) } };
 }
 
 function bindCondition(item: ColumnCondition, columns: readonly HudiField[]): Bound {
-  const { column: name, op } = item;
-  const path = columnPath(columns, name);
-  if (!path) {throw invalid(`The table has no column ${JSON.stringify(name)}`);}
-  const { type } = path;
-  if (op === 'is-null') {return columnTest(name, path, () => false, true, () => FALSE);}
-  if (op === 'not-null') {return columnTest(name, path, () => true, false, () => TRUE);}
+  const operand = operandOf(item, columns);
+  const { name, type } = operand;
+  const { op } = item;
+  if (op === 'is-null') {return operandTest(operand, () => false, true, () => FALSE);}
+  if (op === 'not-null') {return operandTest(operand, () => true, false, () => TRUE);}
   if (!scalars.has(kindOf(type))) {throw invalid(`Column ${name} is ${describeType(type)} and can only be tested for null`);}
   switch (op) {
     case 'in': case 'not-in': {
       if (!Array.isArray(item.values)) {throw invalid(`The condition on ${name} needs a list of values`);}
-      const member = bindMembership(name, path, item.values);
+      const member = bindMembership(operand, item.values);
       return op === 'in' ? member : negate(member);
     }
     case 'is-nan': case 'not-nan': {
       if (!floats.has(kindOf(type))) {throw invalid(`Column ${name} is ${describeType(type)}, which has no NaN`);}
       const wanted = op === 'is-nan';
-      return columnTest(name, path, (value) => Number.isNaN(value) === wanted, !wanted, EITHER);
+      return operandTest(operand, (value) => Number.isNaN(value) === wanted, !wanted, EITHER);
     }
     case 'starts-with': case 'not-starts-with': case 'like': case 'not-like': {
       const text = item.value;
       if (typeof text !== 'string' || !['string', 'uuid', 'enum'].includes(kindOf(type))) {throw invalid(`The ${op} condition on ${name} needs a text column and a text`);}
-      const bound = op === 'like' || op === 'not-like' ? bindLike(name, path, text)
-        : columnTest(name, path, (value) => (value as string).startsWith(text), null, prefixOutcomes(text, true, comparator('string')));
+      const bound = op === 'like' || op === 'not-like' ? bindLike(operand, text)
+        : operandTest(operand, (value) => (value as string).startsWith(text), null, prefixOutcomes(text, true, comparator('string')));
       return op.startsWith('not') ? negate(bound) : bound;
     }
-    case 'eq': case 'neq': case 'lt': case 'lte': case 'gt': case 'gte': return bindComparison(name, path, op, item.value);
+    case 'eq': case 'neq': case 'lt': case 'lte': case 'gt': case 'gte': return bindComparison(operand, op, item.value);
     default: throw invalid(`Unknown operator ${JSON.stringify(op)} in a condition on ${name}`);
   }
 }
@@ -310,12 +374,17 @@ function bindPredicate(item: Predicate, columns: readonly HudiField[]): Bound {
   return bindCondition(item, columns);
 }
 
-/** Names of the columns that a condition looks at, with a dot for those within structs. */
-function pathsOf(item: Predicate, found: Set<string>): Set<string> {
-  if (item.op === 'not') {pathsOf(item.predicate, found);}
-  else if ('predicates' in item) {for (const child of item.predicates) {pathsOf(child, found);}}
-  else {found.add(item.column);}
-  return found;
+function* conditionsOf(item: Predicate): Generator<ColumnCondition> {
+  if (item.op === 'not') {yield* conditionsOf(item.predicate);}
+  else if ('predicates' in item) {for (const child of item.predicates) {yield* conditionsOf(child);}}
+  else {yield item;}
+}
+
+/** @internal What a function makes of a column that a condition tests. */
+export interface TestedResult {
+  readonly column: string;
+  readonly type: HudiType;
+  readonly usesZone: boolean;
 }
 
 /** @internal A condition whose columns and values were checked against a schema. */
@@ -324,10 +393,17 @@ export class Condition {
   readonly columns: readonly string[];
   /** The columns it tests. Those within structs have a dot in their names. */
   readonly paths: readonly string[];
+  /** The function results it tests, by their {@link resultKey}. */
+  readonly results: ReadonlyMap<string, TestedResult>;
 
   constructor(readonly predicate: Predicate, private readonly schema: readonly HudiField[]) {
     bindPredicate(predicate, schema);
-    this.paths = [...pathsOf(predicate, new Set())];
+    const conditions = [...conditionsOf(predicate)];
+    this.paths = [...new Set(conditions.map(({ column }) => column))];
+    this.results = new Map(conditions.flatMap((item) => {
+      const { type, call } = operandOf(item, schema);
+      return call ? [[call.key, { column: item.column, type, usesZone: call.usesZone }]] : [];
+    }));
     this.columns = [...new Set(this.paths.map((path) => schema.some(({ name }) => name === path) ? path : path.split('.')[0] as string))];
   }
 
@@ -345,8 +421,8 @@ export class Condition {
   }
 
   /** `none` when no row can match, `all` when every row does. */
-  match(rangeOf: RangeOf): 'none' | 'some' | 'all' {
-    const found = bindPredicate(this.predicate, this.schema).outcomes(rangeOf);
+  match(columns: RangeOf, results?: ResultRangeOf): 'none' | 'some' | 'all' {
+    const found = bindPredicate(this.predicate, this.schema).outcomes({ columns, results });
     if (!(found & TRUE)) {return 'none';}
     return found === TRUE ? 'all' : 'some';
   }

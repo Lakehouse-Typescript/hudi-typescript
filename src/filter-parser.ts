@@ -1,5 +1,7 @@
 import { invalid } from './errors.js';
-import type { Predicate } from './predicate.js';
+import { functionOptions } from './functions.js';
+import type { FunctionName } from './functions.js';
+import type { ColumnCondition, Predicate } from './predicate.js';
 
 type Token =
   | { readonly kind: 'name' | 'text' | 'number' | 'symbol'; readonly text: string; readonly at: number }
@@ -28,6 +30,13 @@ function tokenize(source: string): Token[] {
 const comparisons = { '=': 'eq', '==': 'eq', '!=': 'neq', '<>': 'neq', '<': 'lt', '<=': 'lte', '>': 'gt', '>=': 'gte' } as const;
 const mirrored = { eq: 'eq', neq: 'neq', lt: 'gt', lte: 'gte', gt: 'lt', gte: 'lte' } as const;
 type Comparison = keyof typeof mirrored;
+
+/** What a condition is about: a column, or a function of one. */
+type Operand = Pick<ColumnCondition, 'column' | 'function' | 'options'>;
+
+const otherNames: Readonly<Record<string, FunctionName>> = { substr: 'substring', dayofmonth: 'day' };
+/** Arguments that SQL lets one leave out. */
+const defaults: Readonly<Record<string, Readonly<Record<string, string>>>> = { substring: { len: '999999999' }, regexp_extract: { idx: '1' } };
 
 const reserved = new Set(['and', 'or', 'not', 'in', 'is', 'like', 'between', 'null', 'true', 'false']);
 const maxDepth = 200;
@@ -104,19 +113,19 @@ class FilterParser {
       const value = this.literal();
       const op = this.comparison();
       if (!op) {throw this.unexpected();}
-      return { column: this.column(), op: mirrored[op], value };
+      return { ...this.operand(), op: mirrored[op], value };
     }
-    return this.condition(this.column());
+    return this.condition(this.operand());
   }
 
-  private condition(column: string): Predicate {
+  private condition(operand: Operand): Predicate {
     const op = this.comparison();
-    if (op) {return { column, op, value: this.literal() };}
+    if (op) {return { ...operand, op, value: this.literal() };}
     if (this.word('is')) {
       const negated = this.word('not');
-      if (this.word('null')) {return { column, op: negated ? 'not-null' : 'is-null' };}
+      if (this.word('null')) {return { ...operand, op: negated ? 'not-null' : 'is-null' };}
       this.expect(this.word('nan'));
-      return { column, op: negated ? 'not-nan' : 'is-nan' };
+      return { ...operand, op: negated ? 'not-nan' : 'is-nan' };
     }
     const negated = this.word('not');
     if (this.word('in')) {
@@ -124,22 +133,22 @@ class FilterParser {
       const values = [this.literal()];
       while (this.symbol(',')) {values.push(this.literal());}
       this.expect(this.symbol(')'));
-      return { column, op: negated ? 'not-in' : 'in', values };
+      return { ...operand, op: negated ? 'not-in' : 'in', values };
     }
     if (this.word('like')) {
       const { kind, text } = this.next;
       this.expect(kind === 'text');
       this.position++;
-      return { column, op: negated ? 'not-like' : 'like', value: text };
+      return { ...operand, op: negated ? 'not-like' : 'like', value: text };
     }
     if (this.word('between')) {
       const from = this.literal();
       this.expect(this.word('and'));
-      const range: Predicate = { op: 'and', predicates: [{ column, op: 'gte', value: from }, { column, op: 'lte', value: this.literal() }] };
+      const range: Predicate = { op: 'and', predicates: [{ ...operand, op: 'gte', value: from }, { ...operand, op: 'lte', value: this.literal() }] };
       return negated ? { op: 'not', predicate: range } : range;
     }
     if (negated) {throw this.unexpected();}
-    return { column, op: 'eq', value: true };
+    return { ...operand, op: 'eq', value: true };
   }
 
   private comparison(): Comparison | undefined {
@@ -147,6 +156,30 @@ class FilterParser {
     if (kind !== 'symbol' || !Object.hasOwn(comparisons, text)) {return undefined;}
     this.position++;
     return comparisons[text as keyof typeof comparisons];
+  }
+
+  private operand(): Operand {
+    const { kind, text } = this.next;
+    const following = this.tokens[this.position + 1];
+    if (kind !== 'name' || following?.kind !== 'symbol' || following.text !== '(' || reserved.has(text.toLowerCase())) {return { column: this.column() };}
+    const word = text.toLowerCase();
+    const name = otherNames[word] ?? word;
+    const known = functionOptions[name];
+    if (!known) {throw invalid(`There is no function ${text}. The functions are ${Object.keys(functionOptions).join(', ')}`);}
+    this.position += 2;
+    let column: string | undefined;
+    const values: string[] = [];
+    do {
+      if (this.startsLiteral()) {values.push(String(this.literal()));} else {
+        if (column !== undefined) {throw this.unexpected();}
+        column = this.column();
+      }
+    } while (this.symbol(','));
+    this.expect(this.symbol(')'));
+    if (column === undefined) {throw invalid(`${name} needs a column`);}
+    if (values.length > known.length) {throw invalid(`${name} takes ${known.length === 0 ? 'a column only' : `a column and ${known.join(', ')}`}`);}
+    const options = { ...defaults[name], ...Object.fromEntries(values.map((value, index) => [known[index], value])) };
+    return { column, function: name as FunctionName, ...(Object.keys(options).length > 0 && { options }) };
   }
 
   private column(): string {

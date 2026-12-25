@@ -5,6 +5,8 @@ import { parseDataFile } from './file-names.js';
 import type { BaseFile, LogFile } from './file-names.js';
 import { fileGroups, listDataFiles, listPartitions, pendingCompactions, replacedGroups, visibleSlices } from './file-view.js';
 import type { FileGroup, FileSlice } from './file-view.js';
+import { resultRanges } from './result-ranges.js';
+import type { FileRanges } from './result-ranges.js';
 import type { ColumnStats } from './metadata-record.js';
 import { MetadataPartition, MetadataTable } from './metadata-table.js';
 import { comparator } from './ordering.js';
@@ -204,14 +206,34 @@ export class Snapshot {
   }
 
   private async prune(slices: FileSlice[], condition: Condition): Promise<FileSlice[]> {
-    const { metadata, versions, config } = this;
+    const { metadata, versions, config, storage } = this;
     // Statistics go by the names that columns had, and a merge function can make up values.
-    if (!metadata?.has(MetadataPartition.columnStats) || versions || slices.length === 0 || config.mergeRules().mode === 'custom') {return slices;}
-    const paths = condition.paths.filter((path) => !config.partitionFields.includes(path));
-    if (paths.length === 0) {return slices;}
+    if (!metadata || versions || slices.length === 0 || config.mergeRules().mode === 'custom') {return slices;}
+    const paths = metadata.has(MetadataPartition.columnStats) ? condition.paths.filter((path) => !config.partitionFields.includes(path)) : [];
     const filesOf = ({ base, logs }: FileSlice): (BaseFile | LogFile)[] => [...base ? [base] : [], ...logs.filter(({ cdc }) => !cdc)];
-    const stats = await metadata.columnStats(slices.flatMap(filesOf), paths);
-    return slices.filter((slice) => condition.match(sliceRanges(filesOf(slice), stats, partitionRanges(config, slice.partition))) !== 'none');
+    const files = slices.flatMap(filesOf);
+    try {
+      const [stats, results] = await Promise.all([
+        paths.length > 0 ? metadata.columnStats(files, paths) : new Map<string, ReadonlyMap<string, ColumnStats>>(),
+        condition.results.size > 0 ? resultRanges(storage, config, metadata, condition.results, files) : new Map<string, FileRanges>(),
+      ]);
+      if (stats.size === 0 && results.size === 0) {return slices;}
+      return slices.filter((slice) => {
+        const own = filesOf(slice);
+        const folder = partitionRanges(config, slice.partition);
+        return condition.match(
+          (column, type) => folder(column, type) ?? rangeOfAll(own, type, (path) => {
+            const known = stats.get(path)?.get(column);
+            return known && statsRange(known, type);
+          }),
+          (key, type) => rangeOfAll(own, type, (path) => results.get(key)?.get(path)),
+        ) !== 'none';
+      });
+    } catch (error) {
+      // Somebody dropped an index since.
+      if (error instanceof HudiError && error.code === 'FILE_NOT_FOUND') {return slices;}
+      throw error;
+    }
   }
 }
 
@@ -223,22 +245,15 @@ function removedFiles(details: unknown): (BaseFile | LogFile)[] {
   });
 }
 
-function sliceRanges(
-  files: readonly { readonly partition: string; readonly name: string }[], stats: ReadonlyMap<string, ReadonlyMap<string, ColumnStats>>,
-  partition: RangeOf,
-): RangeOf {
-  return (column, type) => {
-    const known = partition(column, type);
-    if (known) {return known;}
-    let range: ValueRange | undefined;
-    for (const file of files) {
-      const own = stats.get(`${file.partition}/${file.name}`)?.get(column);
-      const next = own && statsRange(own, type);
-      if (!next) {return undefined;}
-      range = range ? joinRanges(range, next, comparator(type)) : next;
-    }
-    return range;
-  };
+/** The range of values in some files. Undefined if nothing is known about one of them. */
+function rangeOfAll(files: readonly { readonly partition: string; readonly name: string }[], type: HudiType, rangeOf: (path: string) => ValueRange | undefined): ValueRange | undefined {
+  let range: ValueRange | undefined;
+  for (const { partition, name } of files) {
+    const next = rangeOf(`${partition}/${name}`);
+    if (!next) {return undefined;}
+    range = range ? joinRanges(range, next, comparator(type)) : next;
+  }
+  return range;
 }
 
 /** Reads a folder's text where only one value of the type can have led to it. */

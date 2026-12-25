@@ -67,11 +67,12 @@ export function statsRange(stats: ColumnStats, type: HudiType): ValueRange | und
 /** @internal The range of the values in either of two ranges. */
 export function joinRanges(left: ValueRange, right: ValueRange, compare: (left: unknown, right: unknown) => number): ValueRange {
   const nulls = left.nulls || right.nulls;
+  const [first, second] = [left.mightHave, right.mightHave];
   if (!left.values) {return { ...right, nulls };}
   if (!right.values) {return { ...left, nulls };}
   return {
     min: left.min === undefined || right.min === undefined ? undefined : compare(left.min, right.min) <= 0 ? left.min : right.min,
     max: left.max === undefined || right.max === undefined ? undefined : compare(left.max, right.max) >= 0 ? left.max : right.max,
-    nulls, values: true,
+    nulls, values: true, mightHave: first && second && ((value) => first(value) || second(value)),
   };
 }
