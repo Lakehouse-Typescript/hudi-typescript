@@ -17,7 +17,6 @@ import { checkMetadata } from './metadata-check.mjs';
 const { values: args } = parseArgs({ options: { from: { type: 'string', default: '1' }, to: { type: 'string', default: '4' }, spark: { type: 'string', default: '0' } } });
 const schema = s.struct({ id: s.string(), city: s.string(), n: s.integer(), note: s.string().nullable(), ts: s.long() });
 const columns = [['id', 'string', false], ['city', 'string', false], ['n', 'int', false], ['note', 'string', true], ['ts', 'long', false]];
-const never = new Promise(() => {});
 
 const text = (rows) => rows.map(({ id, city, n, note, ts }) => JSON.stringify([id, city, n, note ?? null, Number(ts)])).sort().join('\n');
 const without = (rows, id) => rows.split('\n').filter((row) => row && !row.startsWith(`["${id}"`)).join('\n');
@@ -33,8 +32,22 @@ async function copyOf(storage, to) {
   })));
 }
 
+// A process that is gone has no timers. Those of a writer that is stopped here would run on, and keep its table in memory.
+const timers = new Set();
+const { setInterval: startTimer } = globalThis;
+globalThis.setInterval = (...given) => {
+  const timer = startTimer(...given);
+  timers.add(timer);
+  return timer;
+};
+const stopTimers = () => {
+  for (const timer of timers) {clearInterval(timer);}
+  timers.clear();
+};
+
 /** A storage that takes some changes and then answers nothing any more. */
 function mortal(storage, changes) {
+  const never = new Promise(() => {});
   let left = changes;
   let isDead = false;
   let die;
@@ -43,6 +56,7 @@ function mortal(storage, changes) {
     if (isDead) {return never;}
     if (isChange && left-- === 0) {
       isDead = true;
+      stopTimers();
       die(`${name} ${given[0]}`);
       return never;
     }
