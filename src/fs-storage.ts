@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { link, lstat, mkdir, open, readdir, rename, rm, stat, unlink } from 'node:fs/promises';
-import { dirname, resolve } from 'node:path';
+import { basename, dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { HudiError, hasErrorCode, invalid } from './errors.js';
 import { checkKey, notFound } from './storage.js';
@@ -104,6 +104,7 @@ export class FileStorage implements HudiStorage {
   async create(key: string, contents: Uint8Array): Promise<boolean> {
     const path = this.#path(key);
     const temporary = await this.#writeTemporary(path, contents);
+    await removeChecksum(path);
     try {
       await link(temporary, path);
     } catch (error) {
@@ -119,6 +120,7 @@ export class FileStorage implements HudiStorage {
   async replace(key: string, contents: Uint8Array): Promise<void> {
     const path = this.#path(key);
     const temporary = await this.#writeTemporary(path, contents);
+    await removeChecksum(path);
     try {
       await rename(temporary, path);
     } catch (error) {
@@ -129,8 +131,10 @@ export class FileStorage implements HudiStorage {
   }
 
   async remove(key: string): Promise<void> {
+    const path = this.#path(key);
+    await removeChecksum(path);
     try {
-      await unlink(this.#path(key));
+      await unlink(path);
     } catch (error) {
       if (!hasErrorCode(error, 'ENOENT', 'ENOTDIR')) {throw ioFailure(error, key);}
     }
@@ -225,6 +229,11 @@ export class FileStorage implements HudiStorage {
       await handle.close();
     }
   }
+}
+
+/** Hadoop writes a checksum next to each local file, and rejects a file that no longer has the same one. */
+async function removeChecksum(path: string): Promise<void> {
+  await unlink(`${dirname(path)}/.${basename(path)}.crc`).catch(() => undefined);
 }
 
 function contentVersion(contents: Uint8Array): string {
