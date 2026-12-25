@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
-import { createTable, MemoryStorage, openTable, s } from '../dist/index.js';
+import { createTable, InProcessLockProvider, MemoryStorage, openTable, s } from '../dist/index.js';
 
 const schema = s.struct({ id: s.string(), city: s.string(), n: s.integer() });
 const row = (n, city = 'x') => ({ id: `k${String(n).padStart(4, '0')}`, city, n });
@@ -96,6 +96,35 @@ for (const type of ['copy-on-write', 'merge-on-read']) {
     });
   });
 }
+
+test('a restore that stops midway already reads as its target, and has to be finished', async () => {
+  const lock = new InProcessLockProvider();
+  for (let changes = 0; ; changes += 2) {
+    const [empty, storage] = await create({ partitionBy: 'city', lock, 'hoodie.clean.commits.retained': 1 });
+    const saved = await (await empty.append(many(0, 6))).savepoint();
+    // The clean takes files that only the commits in between need.
+    let table = await saved.upsert(many(0, 6).map((row) => ({ ...row, n: row.n + 10 })));
+    for (const n of [0, 2, 4]) {table = await table.upsert([row(n, 'x')]);}
+    const [before, after] = [await values(table), range(0, 6)];
+    let left = changes;
+    for (const name of ['create', 'replace', 'remove', 'removeDirectory', 'replaceVersion']) {
+      const change = storage[name].bind(storage);
+      storage[name] = (...given) => {
+        if (left-- <= 0) {throw new Error('no connection');}
+        return change(...given);
+      };
+    }
+    const isDone = await table.restore(saved.instant).then(() => true, () => false);
+    left = Infinity;
+    const now = await openTable(storage, { lock });
+    const isUnderWay = storage.keys().some((key) => key.endsWith('.restore.inflight'));
+    assert.deepEqual(await values(now), isUnderWay ? after : before, `after ${changes} changes`);
+    if (isDone) {break;}
+    if (isUnderWay) {await assert.rejects(now.append([row(9)]), /did not finish. Run restore\('\d+'\) again/u);}
+    const again = await now.restore(saved.instant);
+    assert.deepEqual([await values(again), await values(await again.append([row(9)]))], [after, [...after, 9]]);
+  }
+});
 
 test('upkeep that fails is told, and leaves the commit alone', async () => {
   const [empty, storage] = await create({ 'hoodie.clean.commits.retained': 1 });

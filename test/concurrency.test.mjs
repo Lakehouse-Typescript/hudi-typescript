@@ -74,7 +74,8 @@ for (const type of ['copy-on-write', 'merge-on-read']) {
       const storage = await create();
       const service = async (table) => type === 'merge-on-read' ? table.compact() : table.cluster({ by: 'n' });
       await (await openTable(storage)).upsert([row('a', 2)]);
-      await Promise.all([service(await openTable(storage)), ...[3, 4, 5].map(async (n) => (await openTable(storage)).upsert([row(`m${n}`, n, 'z')]))]);
+      const other = await openTable(storage);
+      await Promise.all([service(other), ...[3, 4, 5].map(async (n) => (await openTable(storage)).upsert([row(`m${n}`, n, 'z')]))]);
       assert.equal(await text(await openTable(storage)), 'a2 b1 c1 m33 m44 m55');
     });
 

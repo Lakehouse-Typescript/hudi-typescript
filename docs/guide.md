@@ -391,7 +391,8 @@ const back = await imported.restore(point!.instant);
 const open = await back.deleteSavepoint(point!.instant);
 ```
 
-Run a restore again if its process ended midway; it goes on from there.
+Readers of this package see the restored state as soon as a restore starts to
+work. Run it again if its process ended midway; it goes on from there.
 
 ## Several writers
 

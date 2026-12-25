@@ -1,5 +1,4 @@
 import { nextInstant } from './clock.js';
-import { requestedDetails } from './commit-metadata.js';
 import { HudiError } from './errors.js';
 import type { BaseFile, LogFile } from './file-names.js';
 import { listDataFiles, listPartitions } from './file-view.js';
@@ -7,13 +6,15 @@ import { removeHeartbeat } from './heartbeat.js';
 import { IndexBuilder } from './index-build.js';
 import { indexedColumn, IndexDefinitions } from './index-definitions.js';
 import { withSchema } from './index-update.js';
-import { isAction, toInstantTime } from './instant.js';
-import type { InstantAction, StoredInstant } from './instant.js';
+import { toInstantTime } from './instant.js';
+import type { InstantAction } from './instant.js';
 import { removeMarkers } from './markers.js';
 import { METADATA_FOLDER, MetadataPartition } from './metadata-table.js';
 import { MetadataWriter } from './metadata-write.js';
 import { mapParallel } from './parallel.js';
 import { PARTITION_FILE } from './partition-files.js';
+import { pendingRestore, restorePlan } from './pending-restore.js';
+import type { RestorePlan, Undone } from './pending-restore.js';
 import type { TimeInput } from './read-options.js';
 import type { RollbackRequest } from './rollback.js';
 import { rollbackRecord } from './rollback.js';
@@ -27,24 +28,12 @@ import { joinKey, removeFiles, removeFolder } from './storage.js';
 import type { WritableStorage } from './storage.js';
 import { changeTableConfig, METADATA_INFLIGHT_KEY, METADATA_PARTITIONS_KEY } from './table-config.js';
 import type { TableConfig } from './table-config.js';
-import { isRecord } from './text.js';
 import { encodeInstantFile, TimelineWriter } from './timeline-write.js';
 import { loadTimeline } from './timeline.js';
 import type { Timeline } from './timeline.js';
-import { enter, pendingRestore } from './transaction.js';
+import { enter } from './transaction.js';
 import type { Opened } from './transaction.js';
 import type { WriteContext } from './write-context.js';
-
-/** An instant that the restore takes back. */
-type Undone = Pick<StoredInstant, 'time' | 'action'>;
-
-/** What a restore is about to do. */
-interface RestorePlan {
-  /** The last commit that stays. */
-  readonly target: string;
-  /** Newest first. */
-  readonly undone: readonly Undone[];
-}
 
 /** What is called differently once it has completed. */
 const completedAction: Partial<Record<InstantAction, InstantAction>> = { compaction: 'commit', logcompaction: 'deltacommit', clustering: 'replacecommit' };
@@ -53,13 +42,6 @@ function encodePlan({ target, undone }: RestorePlan): Uint8Array {
   return encodeInstantFile('restorePlan', {
     instantsToRollback: undone.map(({ time, action }) => ({ commitTime: time, action })), version: 2, savepointToRestoreTimestamp: target,
   });
-}
-
-function parsePlan(details: unknown): RestorePlan | undefined {
-  if (!isRecord(details) || typeof details.savepointToRestoreTimestamp !== 'string' || !Array.isArray(details.instantsToRollback)) {return undefined;}
-  const undone = details.instantsToRollback.filter(isRecord).flatMap(({ commitTime, action }) =>
-    typeof commitTime === 'string' && typeof action === 'string' && isAction(action) ? [{ time: commitTime, action }] : []);
-  return { target: details.savepointToRestoreTimestamp, undone };
 }
 
 const newestFirst = (left: Undone, right: Undone): number => left.time < right.time ? 1 : left.time > right.time ? -1 : 0;
@@ -144,8 +126,7 @@ async function run(context: WriteContext, { storage, timeline, settings }: Opene
   let time: string;
   const writer = new TimelineWriter(storage, config);
   if (pending) {
-    // The plan can be cut short by a writer that died while it wrote it.
-    plan = parsePlan(await requestedDetails(timeline, pending, signal).catch(() => undefined));
+    plan = await restorePlan(timeline, pending, signal);
     time = pending.time;
     if (!plan && pending.state === 'requested') {
       await writer.remove(time, 'restore');

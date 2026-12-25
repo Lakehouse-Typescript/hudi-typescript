@@ -1,6 +1,7 @@
 import { invalid } from './errors.js';
 import type { HudiLockProvider } from './locks.js';
 import { toInstantTime } from './instant.js';
+import { afterRestore } from './pending-restore.js';
 import type { TimeInput } from './read-options.js';
 import type { RowMerge } from './scan.js';
 import type { HudiRow, Row } from './schema-builder.js';
@@ -66,8 +67,9 @@ export async function openState(
   const config = await readTableConfig(storage, signal);
   if (!config) {throw noTable(storage.location);}
   checkReadable(config, storage.location);
-  const timeline = await loadTimeline(storage, config, signal);
-  const latest = await Snapshot.at(timeline, { metadata: metadataTable, signal });
+  const stored = await loadTimeline(storage, config, signal);
+  const restored = await afterRestore(stored, signal);
+  const latest = await Snapshot.at(restored ?? stored, { metadata: restored ? false : metadataTable, signal });
   const snapshot = asOf === undefined ? latest : await latest.before(toInstantTime(asOf, config.zone), signal);
   if (schema) {checkRowSchema(snapshot.schema, schema);}
   const given = takeSettings(settings);

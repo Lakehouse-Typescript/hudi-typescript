@@ -1,6 +1,5 @@
 import { nextInstant, sleep } from './clock.js';
 import { movedStatistics } from './column-moves.js';
-import { requestedDetails } from './commit-metadata.js';
 import type { CommitMetadata, WriteStat } from './commit-metadata.js';
 import { checkConflicts } from './conflicts.js';
 import { schemaName, statsVersion } from './create-table.js';
@@ -10,7 +9,7 @@ import { expressionChanges, expressionEntries, expressionIndexes } from './expre
 import { Heartbeat } from './heartbeat.js';
 import { IndexDefinitions } from './index-definitions.js';
 import { checkIndexes, indexChanges, statisticsFields, withEither, withSchema } from './index-update.js';
-import type { InstantAction, StoredInstant } from './instant.js';
+import type { InstantAction } from './instant.js';
 import { acquireLock } from './locks.js';
 import type { HudiLock } from './locks.js';
 import { Markers, removeMarkers } from './markers.js';
@@ -19,6 +18,7 @@ import { MetadataPartition, MetadataTable } from './metadata-table.js';
 import { MetadataWriter } from './metadata-write.js';
 import { mapParallel } from './parallel.js';
 import { markPartition } from './partition-files.js';
+import { pendingRestore, restorePlan } from './pending-restore.js';
 import { pendingRollbacks, rollbackFailedWrites } from './rollback.js';
 import { EVOLVED_SCHEMA_KEY, printEvolvedSchema, saveHistory, schemaHistory, withVersion } from './schema-evolution.js';
 import { fieldOf, printAvroSchema } from './schema.js';
@@ -31,7 +31,6 @@ import type { WritableStorage } from './storage.js';
 import { checkReadable, noTable, readTableConfig } from './table-config.js';
 import type { TableConfig } from './table-config.js';
 import { SCHEMA_KEY } from './table-schema.js';
-import { isRecord } from './text.js';
 import { encodeCommit, noCommitDetails, TimelineWriter } from './timeline-write.js';
 import { loadTimeline } from './timeline.js';
 import type { Timeline } from './timeline.js';
@@ -48,11 +47,6 @@ export function checkWritable(config: TableConfig, location: string): void {
   checkIndexes(config);
 }
 
-/** @internal A restore that began and did not come to its end. */
-export function pendingRestore(timeline: Timeline): StoredInstant | undefined {
-  return timeline.of('restore').find(({ state }) => state !== 'completed');
-}
-
 /** @internal The table as a writer finds it under the lock. */
 export async function openForWrite(
   storage: WritableStorage, given: ReadonlyMap<string, string>, signal?: AbortSignal, restores = false,
@@ -63,9 +57,8 @@ export async function openForWrite(
   const timeline = await loadTimeline(storage, config, signal);
   const pending = restores ? undefined : pendingRestore(timeline);
   if (pending) {
-    const plan = await requestedDetails(timeline, pending, signal).catch(() => undefined);
-    const target = isRecord(plan) && typeof plan.savepointToRestoreTimestamp === 'string' ? plan.savepointToRestoreTimestamp : undefined;
-    throw new HudiError('INVALID_OPERATION', `A restore of ${storage.location} did not finish. Run ${target === undefined ? 'it' : `restore('${target}')`} again`);
+    const plan = await restorePlan(timeline, pending, signal);
+    throw new HudiError('INVALID_OPERATION', `A restore of ${storage.location} did not finish. Run ${plan ? `restore('${plan.target}')` : 'it'} again`);
   }
   return { timeline, settings: new Settings(config, given) };
 }

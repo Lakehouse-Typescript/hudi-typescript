@@ -66,6 +66,11 @@ export class Timeline {
     return new Timeline(this.storage, this.config, [...this.instants, instant], this.loadArchive);
   }
 
+  /** The timeline as if some instants had never been there. */
+  without(times: ReadonlySet<string>): Timeline {
+    return new Timeline(this.storage, this.config, this.instants.filter(({ time }) => !times.has(time)), this.loadArchive);
+  }
+
   /** Commits and services that change data files, pending ones included. */
   get writes(): StoredInstant[] {
     return this.instants.filter(({ action }) => writeActions.has(action));

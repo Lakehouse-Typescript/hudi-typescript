@@ -6,6 +6,7 @@ import { parseDataFile } from './file-names.js';
 import type { BaseFile, LogFile } from './file-names.js';
 import { fileGroups, filesOf, listDataFiles, listPartitions, pendingCompactions, replacedGroups, visibleSlices } from './file-view.js';
 import type { FileGroup, FileSlice } from './file-view.js';
+import { afterRestore } from './pending-restore.js';
 import { resultRanges } from './result-ranges.js';
 import type { FileRanges } from './result-ranges.js';
 import type { ColumnStats } from './metadata-record.js';
@@ -79,7 +80,9 @@ export class Snapshot {
     const config = await readTableConfig(storage, signal);
     if (!config) {throw noTable(storage.location);}
     checkReadable(config, storage.location);
-    return Snapshot.at(await loadTimeline(storage, config, signal), { until, metadata, signal });
+    const timeline = await loadTimeline(storage, config, signal);
+    const restored = await afterRestore(timeline, signal);
+    return Snapshot.at(restored ?? timeline, { until, metadata: metadata && !restored, signal });
   }
 
   static async at(timeline: Timeline, { until, metadata = true, signal }: SnapshotOptions = {}): Promise<Snapshot> {
