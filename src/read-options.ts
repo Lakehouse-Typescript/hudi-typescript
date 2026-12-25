@@ -8,9 +8,14 @@ export type MetaColumn =
 
 export type ReadColumnName<RowType extends object = Row> = Extract<keyof RowType, string> | MetaColumn;
 
+/** Whether these are all names, which stands for no choice of columns. A choice of every one of them is a tuple. */
+type IsAnyColumn<RowType extends object, Columns extends readonly string[]> = string extends Columns[number] ? true
+  : number extends Columns['length'] ? [ReadColumnName<RowType>] extends [Columns[number]] ? true : false : false;
+
 /** A row with only some columns. */
-export type SelectedRow<RowType extends object, Columns extends readonly string[]> = string extends Columns[number] ? RowType
-  : { [Name in Columns[number]]: Name extends keyof RowType ? RowType[Name] : string };
+export type SelectedRow<RowType extends object, Columns extends readonly string[]> = IsAnyColumn<RowType, Columns> extends true ? RowType : {
+  [Name in Columns[number]]: Name extends keyof RowType ? RowType[Name] : string;
+};
 
 /**
  * A point on the timeline: an instant time such as `20250131120000000`, a date with or without a time

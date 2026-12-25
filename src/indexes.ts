@@ -11,6 +11,7 @@ import type { IndexDefinition } from './index-definitions.js';
 import { MetadataPartition, METADATA_FOLDER } from './metadata-table.js';
 import { MetadataWriter } from './metadata-write.js';
 import { secondaryIndex } from './secondary-index.js';
+import { META_FIELDS } from './schema.js';
 import type { HudiStruct } from './schema.js';
 import { serviceContext } from './service.js';
 import type { ServiceOptions } from './service.js';
@@ -93,7 +94,7 @@ const plainTypes: ReadonlyMap<string, IndexOptions['type']> = new Map([[recordIn
 const givenName = (partition: string): string => partition.startsWith(secondaryPrefix) ? partition.slice(secondaryPrefix.length)
   : partition.startsWith(expressionPrefix) ? partition.slice(expressionPrefix.length) : partition;
 
-function describe(partition: string, definition: IndexDefinition | undefined): HudiIndex | undefined {
+function describe(partition: string, definition: IndexDefinition | undefined, keys: readonly string[]): HudiIndex | undefined {
   const name = givenName(partition);
   const columns = definition?.sourceFields ?? [];
   if (partition.startsWith(secondaryPrefix)) {return { name, type: 'secondary', columns };}
@@ -102,13 +103,13 @@ function describe(partition: string, definition: IndexDefinition | undefined): H
     return { name, type: 'expression', columns, function: definition?.function ?? '', options, using: definition?.type === bloomFilters ? 'bloom' : 'column-stats' };
   }
   const type = plainTypes.get(partition);
-  return type && { name, type, columns, ...(type === 'record' && { scope: definition?.options.isPartitioned === 'true' ? 'partition' : 'table' }) };
+  return type && { name, type, columns: type === 'column-stats' ? columns.filter((column) => !META_FIELDS.includes(column)) : keys, ...(type === 'record' && { scope: definition?.options.isPartitioned === 'true' ? 'partition' : 'table' }) };
 }
 
 /** @internal The indexes that readers use. */
 export async function listIndexes({ timeline: { storage, config } }: Snapshot, signal?: AbortSignal): Promise<HudiIndex[]> {
   const definitions = await IndexDefinitions.load(storage, config, signal);
-  return config.metadataPartitions.flatMap((name) => describe(name, definitions.get(name)) ?? []);
+  return config.metadataPartitions.flatMap((name) => describe(name, definitions.get(name), config.recordKeyFields) ?? []);
 }
 
 function indexName(prefix: string, name: string): string {
