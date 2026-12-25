@@ -1,0 +1,256 @@
+import { corrupt, invalid, UnsupportedHudiFeatureError } from './errors.js';
+import { columnPath, valueAt } from './ordering.js';
+import type { ColumnPath } from './ordering.js';
+import { escapePartition, NULL_PARTITION } from './partition-path.js';
+import type { HudiField, HudiType } from './schema.js';
+import { kindOf } from './schema.js';
+import type { KeyGeneratorKind, TableConfig } from './table-config.js';
+import { toHex } from './text.js';
+import { dateFormatter, dateParser } from './time-format.js';
+import type { Zone } from './time-format.js';
+import { floorDiv, formatDate, javaNumber } from './values.js';
+
+type Columns = readonly ArrayLike<unknown>[];
+/** A setting of the writer, of the table or of Hudi's defaults, in this order. */
+export type Setting = (key: string) => string | undefined;
+
+/** @internal The generator that Hudi picks for key and partition columns when none is set. */
+export function inferKeyGenerator(keys: number, partition: readonly { readonly type?: string }[]): KeyGeneratorKind {
+  const [first] = partition;
+  if (!first) {return 'non-partitioned';}
+  if (first.type !== undefined) {return 'custom';}
+  return partition.length > 1 || keys > 1 ? 'complex' : 'simple';
+}
+
+/** A decimal as Java's `BigDecimal.toString` prints it: very small numbers get an exponent. */
+function javaDecimal(unscaled: bigint, scale: number): string {
+  const negative = unscaled < 0n;
+  const digits = String(negative ? -unscaled : unscaled);
+  const exponent = digits.length - 1 - scale;
+  let text: string;
+  if (scale === 0) {text = digits;}
+  else if (exponent >= -6) {
+    const padded = digits.padStart(scale + 1, '0');
+    text = `${padded.slice(0, -scale)}.${padded.slice(-scale)}`;
+  } else {text = `${digits.length > 1 ? `${digits[0]}.${digits.slice(1)}` : digits}E${exponent}`;}
+  return negative ? `-${text}` : text;
+}
+
+/** A timestamp as `java.sql.Timestamp` prints it, for tables that ask for readable timestamps in keys. */
+const timestampText = dateFormatter('yyyy-MM-dd HH:mm:ss');
+
+function sqlTimestamp(ms: number): string {
+  const fraction = String(((ms % 1000) + 1000) % 1000).padStart(3, '0').replace(/0{1,2}$/u, '');
+  return `${timestampText(Math.floor(ms / 1000) * 1000, undefined)}.${fraction}`;
+}
+
+/** The text that a value has in keys and folder names. */
+export function keyText(type: HudiType, name: string, readableTimestamps = false): (value: unknown) => string {
+  if (typeof type === 'object' && type.type === 'decimal') {
+    const { scale } = type;
+    return (value) => javaDecimal(value as bigint, scale);
+  }
+  switch (kindOf(type)) {
+    case 'string': case 'uuid': case 'enum': return (value) => value as string;
+    case 'float': return (value) => javaNumber(value as number, true);
+    case 'double': return (value) => javaNumber(value as number);
+    case 'date': return (value) => formatDate(value as number);
+    case 'binary': case 'fixed': return (value) => toHex(value as Uint8Array);
+    case 'timestamp': return readableTimestamps ? (value) => sqlTimestamp(Number(floorDiv(value as bigint, 1000n))) : String;
+    case 'timestamp_millis': return readableTimestamps ? (value) => sqlTimestamp(Number(value)) : String;
+    case 'boolean': case 'int': case 'long': case 'timestamp_ntz': case 'timestamp_ntz_millis': case 'time_millis': case 'time_micros': return String;
+    default: throw new UnsupportedHudiFeatureError(`Column ${name} cannot be part of a key, because of its type ${kindOf(type)}`);
+  }
+}
+
+const timePrefix = 'hoodie.keygen.timebased.';
+const units: Readonly<Record<string, bigint>> = {
+  NANOSECONDS: 1n, MICROSECONDS: 1000n, MILLISECONDS: 1_000_000n, SECONDS: 1_000_000_000n, MINUTES: 60_000_000_000n, HOURS: 3_600_000_000_000n,
+  DAYS: 86_400_000_000_000n,
+};
+
+/** Compiles the generator that turns a time into a folder name by a date pattern. */
+function timePartition(setting: Setting, type: HudiType, name: string): (value: unknown) => string {
+  const get = (key: string): string => setting(`${timePrefix}${key}`) ?? setting(`hoodie.deltastreamer.keygen.timebased.${key}`) ?? '';
+  const kind = get('timestamp.type');
+  const outputPattern = get('output.dateformat');
+  if (!kind || !outputPattern) {throw invalid(`A timestamp key generator needs ${timePrefix}timestamp.type and ${timePrefix}output.dateformat`);}
+  const zoneOf = (key: string): Zone => (get('timezone') || get(key)).trim() || undefined;
+  const [inputZone, outputZone] = [zoneOf('input.timezone'), zoneOf('output.timezone')];
+  const print = dateFormatter(outputPattern);
+  const isText = kind === 'DATE_STRING' || kind === 'MIXED';
+  let unit: bigint | undefined;
+  switch (kind) {
+    case 'DATE_STRING': case 'MIXED': break;
+    case 'EPOCHMILLISECONDS': unit = units.MILLISECONDS; break;
+    case 'EPOCHMICROSECONDS': unit = units.MICROSECONDS; break;
+    case 'UNIX_TIMESTAMP': unit = units.SECONDS; break;
+    case 'SCALAR': unit = units[(get('timestamp.scalar.time.unit') || 'SECONDS').toUpperCase()]; break;
+    default: throw invalid(`Unknown ${timePrefix}timestamp.type ${kind}`);
+  }
+  if (!isText && unit === undefined) {throw invalid(`Unknown ${timePrefix}timestamp.scalar.time.unit ${get('timestamp.scalar.time.unit')}`);}
+  const fromNumber = (value: bigint): string => {
+    if (unit === undefined) {throw invalid(`Column ${name} takes a date text for its partition, not ${value}`);}
+    return print(Number(value * unit / 1_000_000n), outputZone);
+  };
+  if (['string', 'enum', 'uuid'].includes(kindOf(type))) {
+    if (!isText) {throw invalid(`Partition column ${name} is text, which needs ${timePrefix}timestamp.type=DATE_STRING`);}
+    const patterns = get('input.dateformat').split(new RegExp(get('input.dateformat.list.delimiter.regex').trim() || ',', 'u')).map((part) => part.trim());
+    if (!patterns[0]) {throw invalid(`${timePrefix}timestamp.type=${kind} needs ${timePrefix}input.dateformat`);}
+    const parsers = patterns.map(dateParser);
+    const missing = dateFormatter(patterns[0])(1, inputZone ?? outputZone ?? 'UTC');
+    return (value) => {
+      const text = (value ?? missing) as string;
+      for (const parse of parsers) {
+        const parsed = parse(text, inputZone);
+        if (!parsed) {continue;}
+        // Without an output zone the folder is named in the zone of the text itself.
+        const own = parsed.offset === undefined ? undefined : `${parsed.offset < 0 ? '-' : '+'}${String(Math.floor(Math.abs(parsed.offset) / 60)).padStart(2, '0')}:${String(Math.abs(parsed.offset) % 60).padStart(2, '0')}`;
+        return print(parsed.ms, outputZone ?? inputZone ?? own);
+      }
+      throw invalid(`Column ${name} has ${JSON.stringify(text)}, which does not match ${patterns.join(' or ')}`);
+    };
+  }
+  const toWhole = (value: unknown): bigint => {
+    if (typeof value === 'number') {return BigInt(Math.trunc(value));}
+    return typeof type === 'object' && type.type === 'decimal' ? (value as bigint) / 10n ** BigInt(type.scale) : value as bigint;
+  };
+  return (value) => fromNumber(value === null || value === undefined ? 1n : toWhole(value));
+}
+
+const breakingDash = /(?:^|-)\.{0,2}(?=-|$)/u;
+
+/** @internal Rejects folder names that would leave the table or could not be read back. */
+export function checkPartitionPath(path: string): void {
+  if (path !== '' && path.split('/').some((part) => part === '' || part === '.' || part === '..' || part === '.hoodie')) {
+    throw invalid(`${JSON.stringify(path)} cannot be a partition. Set hoodie.datasource.write.partitionpath.urlencode for values with slashes`);
+  }
+}
+
+/** Computes the record keys and partitions of rows, given as columns. */
+export interface KeyGenerator {
+  /** Undefined for tables without key columns, whose rows get generated keys. */
+  readonly key: ((columns: Columns, row: number) => string) | undefined;
+  readonly partition: (columns: Columns, row: number) => string;
+}
+
+function pathOf(columns: readonly HudiField[], name: string, what: string): ColumnPath {
+  const path = columnPath(columns, name);
+  if (!path) {throw invalid(`${what} column ${name} is not in the schema`);}
+  return path;
+}
+
+function reader(path: ColumnPath): (columns: Columns, row: number) => unknown {
+  const { slot, path: steps } = path;
+  if (steps.length === 0) {return (columns, row) => (columns[slot] as ArrayLike<unknown>)[row];}
+  const inner = { ...path, slot: 0 };
+  return (columns, row) => valueAt([(columns[slot] as ArrayLike<unknown>)[row]], inner);
+}
+
+function compileKey(columns: readonly HudiField[], names: readonly string[], named: boolean, readable: boolean): KeyGenerator['key'] {
+  if (names.length === 0) {return undefined;}
+  const parts = names.map((name) => {
+    const path = pathOf(columns, name, 'Record key');
+    return { name, read: reader(path), text: keyText(path.type, name, readable) };
+  });
+  const [only] = parts;
+  if (!named && only) {
+    return (batch, row) => {
+      const value = only.read(batch, row);
+      const text = value === null || value === undefined ? '' : only.text(value);
+      if (text === '') {throw invalid(`Row ${row} has no value in its record key column ${only.name}`);}
+      return text;
+    };
+  }
+  return (batch, row) => {
+    let result = '';
+    let filled = false;
+    for (const { name, read, text } of parts) {
+      const value = read(batch, row);
+      let part = '__null__';
+      if (value !== null && value !== undefined) {
+        part = text(value);
+        if (part === '') {part = '__empty__';} else {filled = true;}
+      }
+      result += `${result && ','}${name}:${part}`;
+    }
+    if (!filled) {throw invalid(`Row ${row} has no value in any of its record key columns ${names.join(', ')}`);}
+    return result;
+  };
+}
+
+/** @internal Compiles the key generator of a table for rows with these columns. */
+export function keyGenerator(config: TableConfig, columns: readonly HudiField[], setting: Setting = (key) => config.get(key)): KeyGenerator {
+  const { recordKeyFields, partitionSpec } = config;
+  const kind = config.keyGenerator ?? inferKeyGenerator(recordKeyFields.length, partitionSpec);
+  if (kind === 'user-provided') {
+    throw new UnsupportedHudiFeatureError(`The table uses the key generator ${config.get('hoodie.table.keygenerator.class') ?? 'of another application'}`);
+  }
+  const flag = (key: string): boolean => setting(key)?.toLowerCase() === 'true';
+  const readable = flag('hoodie.datasource.write.keygenerator.consistent.logical.timestamp.enabled');
+  const named = recordKeyFields.length > 1 || kind === 'complex' && !flag('hoodie.write.complex.keygen.new.encoding');
+  const slashes = partitionSpec.length === 1 && flag('hoodie.datasource.write.slash.separated.date.partitioning');
+  const { hiveStyle, urlEncoded } = config;
+  const parts = partitionSpec.map(({ name, type }) => {
+    const path = pathOf(columns, name, 'Partition');
+    const isTime = type === 'TIMESTAMP' || type === undefined && kind === 'timestamp';
+    const print = isTime ? timePartition(setting, path.type, name) : keyText(path.type, name, readable);
+    return {
+      read: reader(path),
+      text(value: unknown): string {
+        let text = isTime ? print(value) : value === null || value === undefined ? '' : print(value);
+        if (text === '') {text = NULL_PARTITION;}
+        else if (urlEncoded) {text = escapePartition(text);}
+        if (slashes && !isTime && !breakingDash.test(text)) {text = text.replaceAll('-', '/');}
+        return hiveStyle ? `${name}=${text}` : text;
+      },
+      cache: new Map<unknown, string>(),
+    };
+  });
+  const key = compileKey(columns, recordKeyFields, named, readable);
+  const [only] = parts;
+  if (!only) {return { key, partition: () => '' };}
+  // Batches repeat few partition values many times.
+  const textOf = ({ cache, text }: (typeof parts)[number], value: unknown): string => {
+    let found = cache.get(value);
+    if (found === undefined) {
+      found = text(value);
+      if (parts.length === 1) {checkPartitionPath(found);}
+      if (cache.size >= 10_000 || value instanceof Uint8Array) {cache.clear();}
+      cache.set(value, found);
+    }
+    return found;
+  };
+  if (parts.length === 1) {return { key, partition: (batch, row) => textOf(only, only.read(batch, row)) };}
+  const paths = new Set<string>();
+  return {
+    key,
+    partition(batch, row) {
+      let path = '';
+      for (const part of parts) {path += `${path && '/'}${textOf(part, part.read(batch, row))}`;}
+      if (!paths.has(path)) {
+        checkPartitionPath(path);
+        paths.add(path);
+      }
+      return path;
+    },
+  };
+}
+
+/** @internal Splits a record key into the values of its columns. Null stands for a missing one. */
+export function splitRecordKey(key: string, names: readonly string[]): (string | null)[] {
+  if (names.length === 1 && !key.startsWith(`${names[0] as string}:`)) {return [key];}
+  const values: (string | null)[] = [];
+  let position = 0;
+  for (const [index, name] of names.entries()) {
+    if (!key.startsWith(`${name}:`, position)) {throw corrupt(`Record key ${JSON.stringify(key)} does not have the columns ${names.join(', ')}`);}
+    const start = position + name.length + 1;
+    const next = names[index + 1];
+    const end = next === undefined ? key.length : key.indexOf(`,${next}:`, start);
+    if (end < 0) {throw corrupt(`Record key ${JSON.stringify(key)} does not have the columns ${names.join(', ')}`);}
+    const text = key.slice(start, end);
+    values.push(text === '__null__' ? null : text === '__empty__' ? '' : text);
+    position = end + 1;
+  }
+  return values;
+}
