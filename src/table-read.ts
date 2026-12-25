@@ -1,6 +1,6 @@
 import { readChanges } from './changes.js';
 import type { ChangeOptions, RowChange } from './changes.js';
-import { invalid } from './errors.js';
+import { HudiError, invalid } from './errors.js';
 import { readHistory } from './history.js';
 import type { HistoryOptions, HudiCommit } from './history.js';
 import { IndexDefinitions } from './index-definitions.js';
@@ -9,6 +9,7 @@ import type { LookupSource } from './index-lookup.js';
 import { readByKey, readByKeys } from './key-read.js';
 import { toInstantTime } from './instant.js';
 import type { ColumnarBatch, ColumnarScanOptions, KeyReadOptions, ReadColumnName, ReadOptions, SelectedRow, TimeInput } from './read-options.js';
+import { isOutdated } from './outdated.js';
 import type { RowKey } from './row-keys.js';
 import { rowBuilder, valueReader } from './row-values.js';
 import { planScan, scanBatches } from './scan.js';
@@ -16,6 +17,7 @@ import type { RowMerge, Scan } from './scan.js';
 import type { Row } from './schema-builder.js';
 import type { HudiField, HudiStruct } from './schema.js';
 import { Settings } from './settings.js';
+import type { Batch } from './slice-reader.js';
 import { Snapshot } from './snapshot.js';
 import type { HudiTableType, TableConfig } from './table-config.js';
 import { same } from './values.js';
@@ -70,7 +72,7 @@ export class HudiTableReader<RowType extends object = Row> {
   async get<const Columns extends Names<RowType> = Names<RowType>>(
     key: RowKey, { columns, signal }: KeyReadOptions<RowType, Columns> = {},
   ): Promise<SelectedRow<RowType, Columns> | undefined> {
-    return await readByKey(this.source(signal), key, columns) as SelectedRow<RowType, Columns> | undefined;
+    return await this.present(signal, readByKey(this.source(signal), key, columns)) as SelectedRow<RowType, Columns> | undefined;
   }
 
   /** The rows with these keys, in the order of the keys. Keys without a row are left out. */
@@ -78,7 +80,7 @@ export class HudiTableReader<RowType extends object = Row> {
     keys: Iterable<RowKey>, { columns, signal }: KeyReadOptions<RowType, Columns> = {},
   ): Promise<SelectedRow<RowType, Columns>[]> {
     if (typeof keys === 'string') {throw invalid('getAll takes a list of keys');}
-    return await readByKeys(this.source(signal), [...keys], columns) as SelectedRow<RowType, Columns>[];
+    return await this.present(signal, readByKeys(this.source(signal), [...keys], columns)) as SelectedRow<RowType, Columns>[];
   }
 
   /** All matching rows at once. */
@@ -108,13 +110,29 @@ export class HudiTableReader<RowType extends object = Row> {
 
   private plan(options: ReadOptions): Promise<Scan> {
     const source = this.source(options.signal);
-    return planScan({ ...source, ...(this._state.uniqueKeys && { lookup: (condition, keys) => indexedGroups(source, condition, keys) }) }, options);
+    return this.present(options.signal, planScan({ ...source, ...(this._state.uniqueKeys && { lookup: (condition, keys) => indexedGroups(source, condition, keys) }) }, options));
+  }
+
+  /** Cleaning may take files away that this object still sees. */
+  private async present<Result>(signal: AbortSignal | undefined, result: Promise<Result>): Promise<Result> {
+    try {return await result;} catch (error) {
+      const { snapshot } = this._state;
+      if (!await isOutdated(error, snapshot, signal).catch(() => false)) {throw error;}
+      throw new HudiError('SNAPSHOT_UNAVAILABLE', `Cleaning has removed files that the table had at ${snapshot.instant}. Read its newest state with latest()`, { cause: error });
+    }
+  }
+
+  private async* run(scan: Scan, signal: AbortSignal | undefined): AsyncGenerator<Batch, void, undefined> {
+    const batches = scanBatches(scan);
+    try {
+      for (let result = await this.present(signal, batches.next()); !result.done; result = await this.present(signal, batches.next())) {yield result.value;}
+    } finally {await batches.return();}
   }
 
   private async* batches(options: ReadOptions) {
     const scan = await this.plan(options);
     const build = rowBuilder(scan.columns);
-    for await (const batch of scanBatches(scan)) {yield { batch, build };}
+    for await (const batch of this.run(scan, options.signal)) {yield { batch, build };}
   }
 
   /** Matching rows in batches of one array per column. */
@@ -124,7 +142,7 @@ export class HudiTableReader<RowType extends object = Row> {
     if (!Number.isSafeInteger(batchSize) || batchSize < 1) {throw invalid('batchSize must be a whole number above 0');}
     const scan = await this.plan(options as ReadOptions);
     const readers = scan.columns.map(({ type }) => valueReader(type));
-    for await (const { rows, columns } of scanBatches(scan)) {
+    for await (const { rows, columns } of this.run(scan, options.signal)) {
       for (let start = 0; start < rows; start += batchSize) {
         const end = Math.min(rows, start + batchSize);
         const vectors = scan.columns.map((_, slot) => slice(columns[slot] as ArrayLike<unknown>, start, end, readers[slot] as Convert));
@@ -141,7 +159,7 @@ export class HudiTableReader<RowType extends object = Row> {
     const readers = scan.columns.map(({ type }) => valueReader(type));
     const parts: ArrayLike<unknown>[][] = scan.columns.map(() => []);
     let rowCount = 0;
-    for await (const { rows, columns } of scanBatches(scan)) {
+    for await (const { rows, columns } of this.run(scan, options.signal)) {
       rowCount += rows;
       for (const [slot, list] of parts.entries()) {list.push(slice(columns[slot] as ArrayLike<unknown>, 0, rows, readers[slot] as Convert));}
     }

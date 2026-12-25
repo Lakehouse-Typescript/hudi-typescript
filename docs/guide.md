@@ -551,7 +551,7 @@ try {
 | `INVALID_OPERATION` | Something that this table's settings or state rule out; the message says what to do first. |
 | `COMMIT_CONFLICT` | Other writers kept changing the same files. Run the write again. |
 | `LOCK_TIMEOUT` | Another writer held the lock for the whole waiting time. |
-| `SNAPSHOT_UNAVAILABLE` | Cleaning removed the files of that point in time. |
+| `SNAPSHOT_UNAVAILABLE` | Cleaning removed the files of that point in time. `latest()` gives the newest state. |
 | `FILE_NOT_FOUND`, `CORRUPT_DATA`, `IO_FAILURE` | What the storage returned. |
 | `UNSUPPORTED_FEATURE` | A feature or table version for another engine. |
 

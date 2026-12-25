@@ -16,6 +16,7 @@ import { Markers, removeMarkers } from './markers.js';
 import type { Marker } from './markers.js';
 import { MetadataPartition, MetadataTable } from './metadata-table.js';
 import { MetadataWriter } from './metadata-write.js';
+import { isOutdated } from './outdated.js';
 import { mapParallel } from './parallel.js';
 import { markPartition } from './partition-files.js';
 import { pendingRestore, restorePlan } from './pending-restore.js';
@@ -363,7 +364,10 @@ export async function transact(
       });
       return isDone ? instant : undefined;
     } catch (error) {
-      if (!(error instanceof HudiCommitConflictError) || !canRepeat() || attempt > settings.number(retries, 9)) {throw error;}
+      // Somebody replaced the files that are gone, so this is a conflict as well.
+      const conflict = await isOutdated(error, snapshot, signal).catch(() => false)
+        ? new HudiCommitConflictError(`Another writer replaced files that commit ${instant} was reading. Nothing of ${instant} is visible`, { cause: error }) : error;
+      if (!(conflict instanceof HudiCommitConflictError) || !canRepeat() || attempt > settings.number(retries, 9)) {throw conflict;}
       // Writers that got in each other's way come back at different times.
       await sleep(Math.random() * Math.min(5000, 50 * 2 ** attempt), signal);
     }

@@ -10,6 +10,7 @@ import { INDEX_DEFINITIONS_FILE, INDEX_DEFINITIONS_KEY, IndexDefinitions } from 
 import type { IndexDefinition } from './index-definitions.js';
 import { MetadataPartition, METADATA_FOLDER } from './metadata-table.js';
 import { MetadataWriter } from './metadata-write.js';
+import { isMissingFile } from './outdated.js';
 import { secondaryIndex } from './secondary-index.js';
 import { META_FIELDS } from './schema.js';
 import type { HudiStruct } from './schema.js';
@@ -205,6 +206,15 @@ async function usedInstants(storage: WritableStorage, config: TableConfig, signa
   return new Set([...timeline.instants, ...await timeline.archived()].map(({ time }) => time));
 }
 
+/** Looks at the table again when cleaning took a file away before it was read. */
+async function repeated<Result>(look: () => Promise<Result>): Promise<Result> {
+  for (let looks = 1; ; looks++) {
+    try {return await look();} catch (error) {
+      if (!isMissingFile(error) || looks === 20) {throw error;}
+    }
+  }
+}
+
 /** @internal Builds an index from the rows that are there. Writers only have to wait for the end of it. */
 export async function createIndex(context: WriteContext, options: IndexOptions): Promise<void> {
   if (typeof options !== 'object' || options === null) {throw invalid('createIndex needs to know the type of the index');}
@@ -221,11 +231,15 @@ export async function createIndex(context: WriteContext, options: IndexOptions):
   };
   onProgress?.({ operation: 'index', phase: 'reading', filesProcessed: 0 });
   // Most of the work is done before the table is locked. What this pass reads, the next one knows.
-  const early = await openForWrite(requireWritable(own.storage), given, signal);
-  await (await prepare(early.timeline, early.settings)).run();
+  await repeated(async () => {
+    const early = await openForWrite(requireWritable(own.storage), given, signal);
+    await (await prepare(early.timeline, early.settings)).run();
+  });
   await enter(own, async ({ storage, timeline, settings }) => {
-    const { plan: { partitions, definitions }, config: next, run } = await prepare(timeline, settings);
-    const starts = await run();
+    const { plan: { partitions, definitions }, config: next, starts } = await repeated(async () => {
+      const { run, ...rest } = await prepare(timeline, settings);
+      return { ...rest, starts: await run() };
+    });
     onProgress?.({ operation: 'index', phase: 'writing', filesProcessed: 0 });
     const writer = new MetadataWriter(storage, timeline.config);
     if (partitions.includes(files)) {

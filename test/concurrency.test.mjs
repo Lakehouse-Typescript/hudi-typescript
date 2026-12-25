@@ -98,3 +98,61 @@ for (const type of ['copy-on-write', 'merge-on-read']) {
     });
   });
 }
+
+describe('files that cleaning takes away', () => {
+  const settings = { recordKey: 'id', 'hoodie.clean.commits.retained': 1 };
+  const schema = s.struct({ id: s.string(), n: s.integer() });
+  /** Commits often enough that all files of the state before are gone. */
+  const moveOn = async (table) => {for (let n = 0; n < 4; n++) {table = await table.upsert([{ id: 'b', n }]);} return table;};
+  /** Runs something once, before the next read of a data file. */
+  const beforeRead = (storage, run) => {
+    const read = storage.read.bind(storage);
+    let isDone = false;
+    storage.read = async (path, ...rest) => {
+      if (!isDone && path.endsWith('.parquet') && !path.startsWith('.hoodie')) {isDone = true; await run();}
+      return read(path, ...rest);
+    };
+  };
+
+  test('a table object says that its rows are gone', async () => {
+    const old = await (await createTable(new MemoryStorage(), schema, settings)).append([{ id: 'a', n: 1 }]);
+    const table = await moveOn(old);
+    for (const look of [() => old.read(), () => old.readColumnar(), () => old.get('a'), () => old.getAll(['a']), async () => {for await (const _ of old.scan()) {/* Never gets here. */}}]) {
+      await assert.rejects(look(), { code: 'SNAPSHOT_UNAVAILABLE', message: /latest\(\)/ });
+    }
+    assert.equal((await old.latest()).instant, table.instant);
+    assert.equal((await (await old.latest()).read()).length, 2);
+  });
+
+  test('a lost file of the newest state is no conflict', async () => {
+    const storage = new MemoryStorage();
+    const table = await (await createTable(storage, schema, settings)).append([{ id: 'a', n: 1 }]);
+    const file = (await storage.list('')).find(({ name }) => name.endsWith('.parquet'));
+    await storage.remove(file.name);
+    await assert.rejects(table.read(), { code: 'FILE_NOT_FOUND' });
+    await assert.rejects(table.upsert([{ id: 'a', n: 2 }]), { code: 'FILE_NOT_FOUND' });
+  });
+
+  test('a write runs again on the new state', async () => {
+    const storage = new MemoryStorage();
+    const lock = new InProcessLockProvider();
+    // Keeping files by their number of versions takes no heed of writes that are under way.
+    const versions = { 'hoodie.clean.policy': 'KEEP_LATEST_FILE_VERSIONS', 'hoodie.clean.fileversions.retained': 1 };
+    const table = await (await createTable(storage, schema, { ...settings, ...versions, lock })).append([{ id: 'a', n: 1 }]);
+    beforeRead(storage, () => moveOn(table));
+    assert.deepEqual((await (await table.upsert([{ id: 'a', n: 9 }])).read()).sort((x, y) => x.id < y.id ? -1 : 1), [{ id: 'a', n: 9 }, { id: 'b', n: 3 }]);
+  });
+
+  for (const type of ['record', 'bloom', 'column-stats']) {
+    test(`an index of the type ${type} is built from the files that are left`, async () => {
+      const storage = new MemoryStorage();
+      const lock = new InProcessLockProvider();
+      const table = await (await createTable(storage, schema, { ...settings, lock, 'hoodie.metadata.index.column.stats.enable': 'false' })).append([{ id: 'a', n: 1 }]);
+      beforeRead(storage, () => moveOn(table));
+      const indexed = await table.createIndex({ type });
+      assert.deepEqual((await indexed.indexes()).map((index) => index.type), [type]);
+      assert.deepEqual(await indexed.read({ where: 'n = 3' }), [{ id: 'b', n: 3 }]);
+      assert.deepEqual(await indexed.get('a'), { id: 'a', n: 1 });
+    });
+  }
+});
