@@ -70,7 +70,7 @@ commit. `read()` returns rows, typed by the schema.
 - Use any `hoodie.*` setting by its own name as an option.
 - Inspect a table with `npx hudi-typescript inspect ./trips`.
 
-It reads tables of Hudi 0.14 up to 1.2 (table versions 6, 8, and 9) and writes
+It reads tables of Hudi 0.11 up to 1.2 (table versions 3 to 9) and writes
 versions 9 and 8, for Hudi 1.0 and later.
 
 ## Documentation
