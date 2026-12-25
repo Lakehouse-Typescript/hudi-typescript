@@ -1,5 +1,6 @@
 // Several processes write to one table at the same time, and get killed at random moments. Each one owns some keys and says what it does,
-// so after each kill its rows must be as before or as after the write that was under way.
+// so after each kill its rows must be as before or as after the write that was under way. Another writer creates and drops indexes, and
+// checks that filters find the same rows with them.
 // usage: node writers.mjs [--seconds 60] [--processes 4] [--type merge-on-read] [--index record]
 import { fork } from 'node:child_process';
 import { mkdirSync, rmSync } from 'node:fs';
@@ -37,7 +38,8 @@ async function write(name) {
       [[...rows.filter(({ id }) => !unique.some((row) => row.id === id)), ...unique], () => table.upsert(unique)],
       [rows.filter(({ n }) => n >= most), () => table.delete({ where: ({ id, n }) => id.startsWith(`${name}-`) && n < most })],
       [rows, () => args.type === 'merge-on-read' ? table.compact() : table.clean({ retainCommits: 2 })],
-    ][[0, 0, 0, 1, 1, 2][roll(6)]];
+      [rows, () => args.index === 'bucket' ? table.clean({ retainCommits: 2 }) : table.cluster()],
+    ][[0, 0, 0, 0, 1, 1, 2, 3][roll(8)]];
     process.send({ next });
     try {
       table = await run();
@@ -50,6 +52,33 @@ async function write(name) {
     }
   }
   process.disconnect();
+}
+
+const indexes = [
+  { type: 'secondary', column: 'n' }, { type: 'expression', column: 'city', function: 'upper' }, { type: 'bloom' }, { type: 'column-stats' },
+].slice(args.index === 'record' ? 0 : 1);
+
+/** Creates an index that is not there or drops one that is, and compares filters with and without the indexes. */
+async function changeIndexes() {
+  const table = await openTable(path, { ...settings, uniqueKeys: true });
+  const present = (await table.indexes()).map(({ type, name }) => ({ type, name }));
+  const index = indexes[roll(indexes.length)];
+  const old = present.find(({ type }) => type === index.type);
+  let next;
+  try {next = await (old ? table.dropIndex(old.name) : table.createIndex(index));} catch (error) {
+    if (error.code !== 'COMMIT_CONFLICT') {throw error;}
+    return 0;
+  }
+  const rows = await next.read();
+  const some = rows[roll(rows.length)] ?? { id: 'none', n: 1, city: 'x' };
+  for (const [where, matches] of [
+    [`n = ${some.n}`, ({ n }) => n === some.n], [`upper(city) = '${some.city.toUpperCase()}'`, ({ city }) => city === some.city], [`id = '${some.id}'`, ({ id }) => id === some.id],
+    [`n > ${some.n}`, ({ n }) => n > some.n],
+  ]) {
+    const found = text(await next.read({ where }));
+    if (found !== text(rows.filter(matches))) {throw new Error(`${where} finds ${found}\ninstead of ${text(rows.filter(matches))}\nafter ${old ? 'dropping' : 'creating'} ${JSON.stringify(index)}`);}
+  }
+  return 1;
 }
 
 async function main() {
@@ -71,6 +100,7 @@ async function main() {
   const rowsOf = async ({ name }) => (await (await openTable(path, settings)).read()).filter(({ id }) => id.startsWith(`${name}-`));
   for (const writer of writers) {start(writer);}
   let kills = 0;
+  let changes = 0;
   let midway = 0;
   for (const until = Date.now() + Number(args.seconds) * 1000; Date.now() < until;) {
     await sleep(300 + roll(1500));
@@ -85,6 +115,7 @@ async function main() {
     if (text(found) !== text(writer.rows)) {throw new Error(`${writer.name} has ${text(found)}\ninstead of ${text(writer.rows)}\nor ${writer.next && text(writer.next)}`);}
     writer.next = undefined;
     start(writer);
+    changes += await changeIndexes();
   }
   for (const writer of writers) {
     writer.process.send('stop');
@@ -93,7 +124,7 @@ async function main() {
   }
   const wrong = await checkMetadata(path);
   if (wrong.length > 0) {throw new Error(wrong.join('\n'));}
-  console.log(`${kills} processes killed, ${midway} of them in a write. ${writers.reduce((sum, { writes }) => sum + writes, 0)} writes are all there`);
+  console.log(`${kills} processes killed, ${midway} of them in a write. ${writers.reduce((sum, { writes }) => sum + writes, 0)} writes are all there, next to ${changes} changes of indexes`);
   rmSync(path, { recursive: true });
 }
 
