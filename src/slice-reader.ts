@@ -6,6 +6,7 @@ import { corrupt, UnsupportedHudiFeatureError } from './errors.js';
 import type { BaseFile, LogFile } from './file-names.js';
 import type { FileSlice } from './file-view.js';
 import { readHFileBytes } from './hfile.js';
+import { KeyLookup } from './key-lookup.js';
 import { blockSchema, decodeAvroRows, decodeDeletes, Header } from './log-format.js';
 import type { LogBlock } from './log-format.js';
 import { scanLogs } from './log-scan.js';
@@ -25,6 +26,7 @@ import type { HudiStorage } from './storage.js';
 import type { MergeRules, TableConfig } from './table-config.js';
 import type { Timeline } from './timeline.js';
 import { defaultValue } from './values.js';
+import { editRows } from './vectors.js';
 
 /** @internal Rows as one array per column. */
 export interface Batch {
@@ -55,6 +57,8 @@ export interface SlicePlan {
   readonly condition?: Condition | undefined;
   /** Only rows with one of these record keys matter. The condition already says so. */
   readonly keys?: readonly string[] | undefined;
+  /** Only rows with one of these keys matter, though others can come back too. */
+  readonly among?: KeyLookup<unknown> | undefined;
   /** The columns with the names they have in a file that a commit wrote. */
   readonly aligned?: ((columns: readonly HudiField[], stored: HudiStruct, instant: string) => Promise<readonly HudiField[]>) | undefined;
   /** Reads the bytes of blobs that Lance files hold, which rows that move to another file need. */
@@ -218,9 +222,11 @@ export class SliceReader {
       // Changes to some columns lack the key columns until they meet their row in the base file.
       const pruning = changes.size === 0 ? 'rows' : this.testsKeys && !partial ? 'groups' : 'none';
       const keys = partial ? undefined : plan.keys;
+      const lookup = positional ? undefined : new KeyLookup(changes as Map<string, Change>);
+      const find = (key: string | number): Change | undefined => lookup ? lookup.get(key as string) : changes.get(key);
       for await (const found of this.readBase(slice.base, changes.size > 0 || plan.within ? this.required : plan.columns, pruning, keys)) {
         const batch = complete ? found : { start: found.start, ...this.written(found) };
-        yield changes.size === 0 ? batch : this.mergeBatch(batch, changes, merger, positional ? (_, row) => batch.start + row : keyOf);
+        yield changes.size === 0 ? batch : this.mergeBatch(batch, changes, find, merger, positional ? (_, row) => batch.start + row : keyOf);
       }
     }
     yield* this.leftovers(changes);
@@ -250,7 +256,7 @@ export class SliceReader {
   private async* readBase(
     base: BaseFile, columns: readonly HudiField[], pruning: 'rows' | 'groups' | 'none', keys?: readonly string[],
   ): AsyncGenerator<Batch & { readonly start: number }, void, undefined> {
-    const { timeline, signal, condition, blobContent } = this.plan;
+    const { timeline, signal, condition, blobContent, among } = this.plan;
     const file = await openBaseFile(timeline, base, { blobContent, signal });
     if (keys && !mightHold(file, keys, keys.length)) {return;}
     const fields = await this.aligned(columns, file.schema, base.instant);
@@ -258,7 +264,7 @@ export class SliceReader {
     const prune = pruning === 'none' ? undefined : condition;
     const early = pruning === 'rows' && condition ? fields.map(({ name }) => condition.columns.includes(name)) : undefined;
     for (const group of file.groups) {
-      if (group.rows === 0 || prune?.match(columnRanges(file, group, fields, folder)) === 'none') {continue;}
+      if (group.rows === 0 || prune?.match(columnRanges(file, group, fields, folder)) === 'none' || among && !hasKeys(file, group, among)) {continue;}
       const read = async (wanted: readonly HudiField[]): Promise<ColumnVector[]> => file.readGroup(group, wanted, signal);
       const vectors = early?.includes(true) && early.includes(false) ? await this.readMatching(group.rows, fields, folder, early, read)
         : placeConstants(await read(fields), folder, group.rows);
@@ -389,37 +395,22 @@ export class SliceReader {
     throw new UnsupportedHudiFeatureError(`Log blocks in the ${block.kind} format cannot be read`);
   }
 
-  private mergeBatch(batch: Batch, changes: Map<string | number, Change>, merger: Merger, keyOf: KeyOf): Batch {
+  private mergeBatch(batch: Batch, changes: Map<string | number, Change>, find: (key: string | number) => Change | undefined, merger: Merger, keyOf: KeyOf): Batch {
     const { rows, columns } = batch;
     const width = this.required.length;
-    const wanted = this.outputWidth;
-    const replaced = new Map<number, unknown[] | null>();
-    let removed = 0;
+    const wanted = columns.slice(0, this.outputWidth);
+    const edits = new Map<number, unknown[] | null>();
     for (let row = 0; row < rows; row++) {
       const key = keyOf(columns, row);
-      const change = changes.get(key);
+      const change = find(key);
       if (!change) {continue;}
       changes.delete(key);
       const base: unknown[] = Array(width);
       for (let column = 0; column < width; column++) {base[column] = (columns[column] as ColumnVector)[row];}
       const result = merger.apply(base, change);
-      if (result === base) {continue;}
-      replaced.set(row, result);
-      if (result === null) {removed++;}
+      if (result !== base) {edits.set(row, result);}
     }
-    if (replaced.size === 0) {return { rows, columns: columns.slice(0, wanted) };}
-    const result: unknown[][] = [];
-    for (let column = 0; column < wanted; column++) {
-      const from = columns[column] as ColumnVector;
-      const to: unknown[] = Array(rows - removed);
-      let next = 0;
-      for (let row = 0; row < rows; row++) {
-        const values = replaced.get(row);
-        if (values === undefined) {to[next++] = from[row];} else if (values !== null) {to[next++] = values[column];}
-      }
-      result.push(to);
-    }
-    return { rows: rows - removed, columns: result };
+    return editRows(wanted, rows, edits);
   }
 
   /** Rows whose keys are not in the base file. */
@@ -447,6 +438,12 @@ function placeConstants(vectors: ColumnVector[], constants: ReadonlyMap<number, 
 
 const constantRange = (value: unknown): ReturnType<RangeOf> => value === null || value === undefined
   ? { nulls: true, values: false } : { min: value, max: value, nulls: false, values: true };
+
+/** @internal Whether a row group can have one of the record keys, by what the file says about it. */
+export function hasKeys(file: StoredRows, group: RowGroupInfo, keys: KeyLookup<unknown>): boolean {
+  const range = file.ranges(group)(RECORD_KEY_FIELD, 'string');
+  return !range?.values || keys.overlaps(range.min as string, range.max as string);
+}
 
 /** What is known about the columns of a row group, by the names that the table has for them. */
 function columnRanges(file: StoredRows, group: RowGroupInfo, fields: readonly HudiField[], folder: ReadonlyMap<number, unknown>): RangeOf {

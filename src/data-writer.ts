@@ -1,23 +1,27 @@
 import { randomUUID } from 'node:crypto';
 import type { BaseFileBuilder, BaseFileContents, BaseFileFormat, RowMeta } from './base-file-write.js';
+import { openBaseFile } from './base-file.js';
 import { summarizeColumn } from './column-stats.js';
 import type { WriteStat } from './commit-metadata.js';
 import type { AddedKeys, WrittenFile } from './draft.js';
 import { logFileName } from './file-names.js';
 import type { FileSlice } from './file-view.js';
 import { recordKeys } from './key-generator.js';
+import type { KeyLookup } from './key-lookup.js';
 import type { KeyDelete } from './log-write.js';
 import { encodeDataBlocks, encodeDeleteBlock, joinBlocks } from './log-write.js';
 import { columnPath, valueAt } from './ordering.js';
-import { constantVector } from './parquet-read.js';
+import { constantVector, ParquetFile } from './parquet-read.js';
 import type { ColumnVector } from './parquet-read.js';
 import type { ColumnSummary } from './parquet-write.js';
 import type { RowMerge } from './scan.js';
 import { sliceReader } from './scan.js';
 import { COMMIT_SEQNO_FIELD, COMMIT_TIME_FIELD, printAvroSchema, RECORD_KEY_FIELD } from './schema.js';
 import type { HudiField, HudiStruct } from './schema.js';
+import { hasKeys } from './slice-reader.js';
 import { joinKey } from './storage.js';
 import type { Transaction } from './transaction.js';
+import { editRows, pickRows } from './vectors.js';
 import { gather } from './write-batch.js';
 import type { WriteBatch } from './write-batch.js';
 
@@ -110,7 +114,7 @@ export class NewFiles {
         const token = transaction.nextToken();
         const id = randomUUID();
         const fileId = `${bucket}${id.slice(bucket.length)}-0`;
-        file = { partition, fileId, token, keys: [], builder: format.create(partition, fileId, instant, token, { columns, rows: chunk.length }) };
+        file = { partition, fileId, token, keys: [], builder: format.create(partition, fileId, instant, token) };
         open.set(slot, file);
       }
       const keys = keysOf(batch, chunk, instant, file.token, file.builder.rows);
@@ -130,7 +134,7 @@ export class NewFiles {
   }
 
   private async close({ partition, fileId, builder, keys }: OpenFile): Promise<void> {
-    const contents = builder.finish();
+    const contents = await builder.finish(this.transaction.signal);
     await this.transaction.writeFile(partition, contents.name, 'CREATE', contents.bytes);
     this.files.push(baseFile(partition, fileId, contents, { numInserts: contents.rows }));
     if (this.keepsKeys) {this.added.push({ partition, fileId, keys });}
@@ -159,16 +163,32 @@ export interface StoredBatch {
 /** @internal New values for some rows of a stored batch. Null takes the row away. */
 export type Edits = ReadonlyMap<number, readonly unknown[] | null>;
 
+/** @internal How to tell from a few columns that an edit leaves a row group alone. */
+export interface Probe {
+  readonly columns?: readonly string[];
+  /** The keys that the edit is about. */
+  readonly among?: KeyLookup<unknown>;
+  /** Gets the columns that `fields` has. */
+  readonly touches?: (batch: StoredBatch, fields: readonly HudiField[]) => boolean;
+}
+
+/** @internal */
+export interface RewriteOptions {
+  /** Rows for the end of the file, once all the others were read. */
+  readonly rest?: (() => RowQueue) | undefined;
+  /** Rows to add while there is room. */
+  readonly queue?: RowQueue | undefined;
+  readonly probe?: Probe | undefined;
+}
+
 /** @internal Writes changes to file groups that are there already. */
 export class GroupWriter {
   /** All columns of a file. */
   readonly stored: readonly HudiField[];
   readonly metaWidth: number;
 
-  /** `statistics` are the columns that the table keeps statistics of. */
   constructor(
     private readonly transaction: Transaction, private readonly format: BaseFileFormat, private readonly merge: RowMerge | undefined,
-    private readonly statistics: readonly HudiField[],
   ) {
     this.stored = format.stored.fields;
     this.metaWidth = this.stored.length - format.schema.fields.length;
@@ -176,11 +196,59 @@ export class GroupWriter {
 
   /** Reads a slice with the columns that files get, and with the key of each row. `fields` can be fewer columns, but have to make up the key. */
   async* read(slice: FileSlice, fields = this.stored): AsyncGenerator<StoredBatch, void, undefined> {
-    const { transaction: { snapshot, signal, config }, merge } = this;
-    const keySlot = fields.findIndex(({ name }) => name === RECORD_KEY_FIELD);
-    const keyOf = keySlot < 0 ? recordKeys(config, fields) : undefined;
-    for await (const { rows, columns } of sliceReader(snapshot, fields, { merge, blobContent: true, signal }).read(slice)) {
-      yield { rows, columns, keys: keyOf ? Array.from({ length: rows }, (_, row) => keyOf(columns, row)) : columns[keySlot] ?? [] };
+    const { transaction: { snapshot, signal }, merge } = this;
+    const keysOf = this.keyReader(fields);
+    for await (const { rows, columns } of sliceReader(snapshot, fields, { merge, blobContent: true, signal }).read(slice)) {yield { rows, columns, keys: keysOf(columns, rows) };}
+  }
+
+  private keyReader(fields: readonly HudiField[]): (columns: readonly ColumnVector[], rows: number) => ColumnVector {
+    const slot = fields.findIndex(({ name }) => name === RECORD_KEY_FIELD);
+    if (slot >= 0) {return (columns) => columns[slot] ?? [];}
+    const keyOf = recordKeys(this.transaction.config, fields);
+    if (!keyOf) {return () => [];}
+    return (columns, rows) => Array.from({ length: rows }, (_, row) => keyOf(columns, row));
+  }
+
+  /** The file of a slice if its row groups can go into the new file as they are. */
+  private async source({ base, logs }: FileSlice, builder: BaseFileBuilder): Promise<ParquetFile | undefined> {
+    const { snapshot: { timeline, versions }, signal } = this.transaction;
+    // After a change of columns, the names in a file can stand for others.
+    if (!base || logs.length > 0 || versions) {return undefined;}
+    const file = await openBaseFile(timeline, base, { signal });
+    return file instanceof ParquetFile && builder.matches(file) ? file : undefined;
+  }
+
+  /** The rows that an edit has to go through, with what it does to them. Row groups without a change go into the new file as they are, where that is possible. */
+  private async* edited(
+    slice: FileSlice, edit: (batch: StoredBatch) => Edits, builder: BaseFileBuilder, { columns: names = [], among, touches }: Probe,
+  ): AsyncGenerator<{ readonly batch: StoredBatch; readonly edits: Edits }, void, undefined> {
+    const { stored, transaction: { signal, config } } = this;
+    const source = await this.source(slice, builder);
+    if (!source) {
+      for await (const batch of this.read(slice)) {yield { batch, edits: edit(batch) };}
+      return;
+    }
+    const keyNames = !touches || !among && !builder.needsKeys ? [] : config.metaFields ? [RECORD_KEY_FIELD] : config.recordKeyFields;
+    const isFirst = ({ name }: HudiField): boolean => names.includes(name) || keyNames.includes(name);
+    const first = touches ? stored.filter(isFirst) : [];
+    const others = touches ? stored.filter((field) => !isFirst(field)) : stored;
+    const firstKeys = keyNames.length > 0 ? this.keyReader(first) : () => [];
+    const allKeys = this.keyReader(stored);
+    for (const group of source.groups) {
+      const { rows } = group;
+      if (rows === 0) {continue;}
+      if (among && !builder.needsKeys && !hasKeys(source, group, among) && await builder.copy(source, group, [], signal)) {continue;}
+      const found = await source.readGroup(group, first, signal);
+      if (touches) {
+        const keys = firstKeys(found, rows);
+        if (!touches({ rows, columns: found, keys }, first) && await builder.copy(source, group, keys, signal)) {continue;}
+      }
+      const rest = await source.readGroup(group, others, signal);
+      const columns = stored.map((field) => first.includes(field) ? found[first.indexOf(field)] as ColumnVector : rest[others.indexOf(field)] as ColumnVector);
+      const batch = { rows, columns, keys: allKeys(columns, rows) };
+      const edits = edit(batch);
+      if (edits.size === 0 && !touches && await builder.copy(source, group, batch.keys, signal)) {continue;}
+      yield { batch, edits };
     }
   }
 
@@ -189,7 +257,7 @@ export class GroupWriter {
    * gives, and those from the queue while there is room. Without any change, nothing is written.
    */
   async rewrite(
-    slice: FileSlice, edit: (batch: StoredBatch) => Edits, { rest, queue }: { readonly rest?: (() => RowQueue) | undefined; readonly queue?: RowQueue | undefined } = {},
+    slice: FileSlice, edit: (batch: StoredBatch) => Edits, { rest, queue, probe = {} }: RewriteOptions = {},
   ): Promise<ChangedGroup | undefined> {
     const { format, transaction, metaWidth, stored } = this;
     const { instant, config } = transaction;
@@ -201,20 +269,15 @@ export class GroupWriter {
     const seqno = stored.findIndex(({ name }) => name === COMMIT_SEQNO_FIELD);
     const commitTime = stored.findIndex(({ name }) => name === COMMIT_TIME_FIELD);
     let updates = 0;
-    let builder: BaseFileBuilder | undefined;
-    const start = (columns: readonly ColumnVector[], rows: number): BaseFileBuilder => builder ??= format.create(partition, fileId, instant, token, { columns, rows });
-    for await (const batch of this.read(slice)) {
+    const own = format.create(partition, fileId, instant, token);
+    for await (const { batch, edits } of this.edited(slice, edit, own, probe)) {
       transaction.signal?.throwIfAborted();
-      const own = start(batch.columns.slice(metaWidth), batch.rows);
-      const edits = edit(batch);
       const replaced = new Map<number, unknown[] | null>();
-      let gone = 0;
       for (const [row, values] of edits) {
         changes?.add(batch.columns.slice(metaWidth).map((column) => column[row]), values?.slice(metaWidth));
         if (!values) {
           replaced.set(row, null);
           removed.push(batch.keys[row] as string);
-          gone++;
           continue;
         }
         const newer = values.slice();
@@ -225,18 +288,12 @@ export class GroupWriter {
         replaced.set(row, newer);
         updates++;
       }
-      const { rows, columns, keys } = gone === 0 ? batch : withoutRows(batch, replaced, gone);
-      const kept = replaced.size === 0 ? columns : gone > 0 ? columns : columns.map((column, slot) => {
-        const copy = Array.from(column);
-        for (const [row, values] of replaced) {copy[row] = (values as unknown[])[slot];}
-        return copy;
-      });
-      own.append(this.metaOf(kept, keys), kept.slice(metaWidth), rows);
+      const { rows, columns, kept } = editRows(batch.columns, batch.rows, replaced);
+      own.append(this.metaOf(columns, kept ? pickRows(batch.keys, kept) : batch.keys), columns.slice(metaWidth), rows);
     }
     const insert = (batch: WriteBatch, rows: readonly number[]): void => {
       if (rows.length === 0) {return;}
       const columns = batch.columns.map((column) => gather(column, rows));
-      const own = start(columns, rows.length);
       const keys = keysOf(batch, rows, instant, token, own.rows);
       own.append({ keys }, columns, rows.length);
       for (const key of keys) {added.push(key);}
@@ -244,10 +301,9 @@ export class GroupWriter {
     };
     const last = rest?.();
     if (last) {insert(last.batch, last.take());}
-    const own = start(stored.slice(metaWidth).map(() => []), 0);
     while (queue && queue.left > 0 && own.size < format.maxBytes) {insert(queue.batch, queue.take(chunkRows));}
     if (updates === 0 && removed.length === 0 && added.length === 0) {return undefined;}
-    const contents = own.finish();
+    const contents = await own.finish(transaction.signal);
     await transaction.writeFile(partition, contents.name, 'MERGE', contents.bytes);
     const cdcStats = changes && await this.writeChanges(partition, fileId, token, changes);
     return {
@@ -261,17 +317,15 @@ export class GroupWriter {
 
   /** Writes the rows of a slice, log files included, into a new base file. The rows keep the commits that wrote them. */
   async compact(slice: FileSlice): Promise<WrittenFile> {
-    const { format, transaction, stored, metaWidth } = this;
+    const { format, transaction, metaWidth } = this;
     const { partition, fileId, base, logs } = slice;
     const token = transaction.nextToken();
-    let builder: BaseFileBuilder | undefined;
-    const start = (columns: readonly ColumnVector[], rows: number): BaseFileBuilder => builder ??= format.create(partition, fileId, transaction.instant, token, { columns, rows });
+    const builder = format.create(partition, fileId, transaction.instant, token);
     for await (const { rows, columns, keys } of this.read(slice)) {
       transaction.signal?.throwIfAborted();
-      const data = columns.slice(metaWidth);
-      start(data, rows).append(this.metaOf(columns, keys), data, rows);
+      builder.append(this.metaOf(columns, keys), columns.slice(metaWidth), rows);
     }
-    const contents = start(stored.slice(metaWidth).map(() => []), 0).finish();
+    const contents = await builder.finish(this.transaction.signal);
     await transaction.writeFile(partition, contents.name, 'MERGE', contents.bytes);
     return baseFile(partition, fileId, contents, {
       prevCommit: slice.instant, prevBaseFile: base?.name ?? '', totalLogFilesCompacted: logs.length, totalLogSizeCompacted: logs.reduce((sum, { size }) => sum + size, 0),
@@ -331,7 +385,7 @@ export class GroupWriter {
     await transaction.writeFile(partition, name, 'CREATE', contents);
     const summaries = new Map<string, ColumnSummary>();
     if (upserts.length > 0) {
-      for (const field of this.statistics) {
+      for (const field of this.format.statistics) {
         const slot = stored.findIndex((column) => column.name === field.name);
         if (slot >= 0) {summaries.set(field.name, summarizeColumn(field, columns[slot] as ColumnVector, upserts));}
       }
@@ -367,7 +421,7 @@ export class MovedRows {
     if (!this.open) {
       const token = transaction.nextToken();
       const fileId = `${randomUUID()}-0`;
-      this.open = { partition, fileId, token, keys: [], builder: format.create(partition, fileId, transaction.instant, token, { columns: data, rows }) };
+      this.open = { partition, fileId, token, keys: [], builder: format.create(partition, fileId, transaction.instant, token) };
     }
     const { builder, keys: own } = this.open;
     builder.append(groups.metaOf(columns, keys), data, rows);
@@ -380,25 +434,11 @@ export class MovedRows {
     if (!open) {return;}
     this.open = undefined;
     const { fileId, builder, keys } = open;
-    const contents = builder.finish();
+    const contents = await builder.finish(this.transaction.signal);
     await this.transaction.writeFile(partition, contents.name, 'CREATE', contents.bytes);
     this.files.push(baseFile(partition, fileId, contents, { numInserts: contents.rows }));
     if (this.keepsKeys) {this.added.push({ partition, fileId, keys });}
   }
-}
-
-/** Applies edits that take rows away. */
-function withoutRows({ rows, columns, keys }: StoredBatch, replaced: Edits, gone: number): StoredBatch {
-  const pick = (from: ColumnVector, slot: number): unknown[] => {
-    const result: unknown[] = Array(rows - gone);
-    let next = 0;
-    for (let row = 0; row < rows; row++) {
-      const values = replaced.get(row);
-      if (values === undefined || values !== null && slot < 0) {result[next++] = from[row];} else if (values !== null) {result[next++] = values[slot];}
-    }
-    return result;
-  };
-  return { rows: rows - gone, columns: columns.map(pick), keys: pick(keys, -1) };
 }
 
 /** The rows before and after each change to a file group, as `changes()` reads them back. */

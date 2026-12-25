@@ -94,7 +94,7 @@ async function carryOut(context: WriteContext, transaction: Transaction, plan: u
   const { settings, config, snapshot, definitions, signal } = transaction;
   const { schema } = snapshot;
   const operations = parseCompactionPlan(plan);
-  const writer = new GroupWriter(transaction, new BaseFileFormat(settings, schema), context.merge, statisticsFields(config, schema, definitions, settings));
+  const writer = new GroupWriter(transaction, new BaseFileFormat(settings, schema, statisticsFields(config, schema, definitions, settings)), context.merge);
   const compacts = new Map<string, ReadonlySet<string>>();
   let rowsProcessed = 0;
   const files = await mapParallel(operations, parallelGroups, async (operation) => {

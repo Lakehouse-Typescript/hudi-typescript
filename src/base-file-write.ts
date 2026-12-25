@@ -8,11 +8,11 @@ import { invalid } from './errors.js';
 import { baseFileName } from './file-names.js';
 import { MetadataPartition } from './metadata-table.js';
 import { constantVector } from './parquet-read.js';
-import type { ColumnVector } from './parquet-read.js';
+import type { ColumnVector, ParquetFile, RowGroupInfo } from './parquet-read.js';
 import { parquetCodec, ParquetFileWriter } from './parquet-write.js';
 import type { ColumnSummary, ParquetWriteOptions } from './parquet-write.js';
-import { COMMIT_SEQNO_FIELD, printAvroSchema, RECORD_KEY_FIELD, withMetaFields } from './schema.js';
-import type { HudiStruct } from './schema.js';
+import { COMMIT_SEQNO_FIELD, FILE_NAME_FIELD, printAvroSchema, RECORD_KEY_FIELD, withMetaFields } from './schema.js';
+import type { HudiField, HudiStruct } from './schema.js';
 import type { Settings } from './settings.js';
 
 /** @internal A finished base file. */
@@ -54,8 +54,8 @@ export class BaseFileFormat {
   private readonly footer: readonly (readonly [string, string])[];
   readonly hasBloomFilter: boolean;
 
-  /** `schema` are the columns that rows are given with. */
-  constructor(readonly settings: Settings, readonly schema: HudiStruct) {
+  /** `schema` are the columns that rows are given with, and `statistics` those that the table keeps statistics of. */
+  constructor(readonly settings: Settings, readonly schema: HudiStruct, readonly statistics: readonly HudiField[]) {
     const { config } = settings;
     this.stored = config.metaFields ? withMetaFields(schema) : schema;
     this.maxBytes = settings.number('hoodie.parquet.max.file.size', 120 * megabyte, 1);
@@ -64,7 +64,7 @@ export class BaseFileFormat {
       codec, level: settings.get('hoodie.parquet.compression.level') ?? (codec === 'zstd' ? '1' : undefined),
       pageBytes: settings.number('hoodie.parquet.page.size', megabyte, 1), dictionary: settings.flag('hoodie.parquet.dictionary.enabled', true),
       distinct: new Set([RECORD_KEY_FIELD, COMMIT_SEQNO_FIELD, ...(config.recordKeyFields.length === 1 ? config.recordKeyFields : [])]),
-      groupRows: groupRowLimit,
+      groupRows: groupRowLimit, summed: new Set(statistics.map(({ name }) => name)),
     };
     this.hasBloomFilter = config.metaFields
       && (settings.flag('hoodie.parquet.bloom.filter.enabled', false) || config.writtenMetadataPartitions.includes(MetadataPartition.bloomFilters) || /BLOOM/iu.test(settings.get('hoodie.index.type') ?? ''));
@@ -90,10 +90,10 @@ export class BaseFileFormat {
     return Math.max(100, Math.min(groupRowLimit, Math.floor(limit / Math.max(1, bytes / sample))));
   }
 
-  create(partition: string, fileId: string, instant: string, token: string, first: { readonly columns: readonly ColumnVector[]; readonly rows: number }): BaseFileBuilder {
+  create(partition: string, fileId: string, instant: string, token: string): BaseFileBuilder {
     const { settings, stored, options, footer } = this;
     const bloom = this.hasBloomFilter ? keyFilter(settings) : undefined;
-    const writer = new ParquetFileWriter(stored, { ...options, groupRows: this.groupRows(first.columns, first.rows) });
+    const writer = new ParquetFileWriter(stored, { ...options, groupRows: (columns, rows) => this.groupRows(columns, rows) });
     return new BaseFileBuilder(writer, footer, partition, baseFileName(fileId, token, instant), instant, `${instant}_${token.split('-')[0] as string}_`, settings.config.metaFields, bloom);
   }
 }
@@ -160,6 +160,25 @@ export class BaseFileBuilder {
       keys, constantVector(this.partition, rows), constantVector(this.name, rows), ...columns,
     ], rows);
     this.written += rows;
+    this.addKeys(keys, rows);
+  }
+
+  /** Whether the file has a Bloom filter, which needs the key of each row. */
+  get needsKeys(): boolean {return this.bloom !== undefined;}
+
+  /** Whether row groups of a file can stay as they are. */
+  matches(file: ParquetFile): boolean {return this.writer.matches(file);}
+
+  /** Takes over a row group of a file that matches, where that is possible. */
+  async copy(file: ParquetFile, group: RowGroupInfo, keys: ColumnVector, signal?: AbortSignal): Promise<boolean> {
+    const changed = new Map(this.metaFields ? [[FILE_NAME_FIELD, constantVector(this.name, group.rows)]] : []);
+    if (!await this.writer.copy(file, group, changed, signal)) {return false;}
+    this.written += group.rows;
+    this.addKeys(keys, group.rows);
+    return true;
+  }
+
+  private addKeys(keys: ColumnVector, rows: number): void {
     if (!this.bloom) {return;}
     for (let row = 0; row < rows; row++) {
       const key = keys[row] as string;
@@ -169,7 +188,8 @@ export class BaseFileBuilder {
     }
   }
 
-  finish(): BaseFileContents {
+  async finish(signal?: AbortSignal): Promise<BaseFileContents> {
+    await this.writer.settle(signal);
     const { bloom, name, footer, minKey, maxKey } = this;
     const text = bloom?.serialize();
     const { bytes, rows, columns } = this.writer.finish([

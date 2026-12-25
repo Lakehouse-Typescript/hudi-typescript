@@ -1,13 +1,15 @@
+import { isDeepStrictEqual } from 'node:util';
 import { parquetFormat, parquetWriteByte, parquetWriteCompression, parquetWriteFile, parquetWriteFragments } from 'parquet-typescript/internal';
 import type { parquetTypes } from 'parquet-typescript/internal';
 import { invalid, UnsupportedHudiFeatureError } from './errors.js';
 import { comparator } from './ordering.js';
 import type { Compare } from './ordering.js';
-import type { ColumnVector } from './parquet-read.js';
+import type { ColumnVector, ParquetFile, RowGroupInfo, StoredChunk } from './parquet-read.js';
 import { blobStruct, decimalWidth, vectorBytes } from './schema.js';
 import type { HudiField, HudiStruct, HudiType } from './schema.js';
 import { decodeUtf8, encodeUtf8 } from './text.js';
 import { decodeUnscaled } from './values.js';
+import { joinVectors } from './vectors.js';
 
 type SchemaElement = parquetTypes.SchemaElement;
 type Repetition = NonNullable<SchemaElement['repetition_type']>;
@@ -139,7 +141,10 @@ export interface ParquetWriteOptions {
   readonly dictionary: boolean;
   /** Columns whose values hardly repeat. */
   readonly distinct: ReadonlySet<string>;
-  readonly groupRows: number;
+  /** Columns to sum up. Undefined for all that can be. */
+  readonly summed?: ReadonlySet<string> | undefined;
+  /** Rows per row group, which can depend on the first rows. */
+  readonly groupRows: number | ((columns: readonly ColumnVector[], rows: number) => number);
 }
 
 interface Column {
@@ -147,10 +152,26 @@ interface Column {
   readonly schema: SchemaElement[];
   readonly properties: Readonly<Record<string, string>>;
   readonly write: Write | undefined;
-  readonly summary: { values: number; nulls: number; min: unknown; max: unknown; bytes: number; uncompressedBytes: number } | undefined;
+  readonly summary: Totals | undefined;
 }
 
-type Chunk = ReturnType<typeof parquetWriteFragments.encodeColumnFragment>['group']['columns'][number];
+/** A column of a copied row group whose bounds are not known yet. */
+interface Unsettled {
+  readonly file: ParquetFile;
+  readonly group: RowGroupInfo;
+  readonly field: HudiField;
+  readonly summary: Totals;
+  /** What the file says, with bounds that are only near the values. */
+  readonly known: ColumnSummary | undefined;
+}
+
+type Totals = { -readonly [Part in keyof ColumnSummary]: ColumnSummary[Part] };
+type Fragment = ReturnType<typeof parquetWriteFragments.encodeColumnFragment>;
+type Chunk = Fragment['group']['columns'][number];
+
+const usualGroupRows = 122_880;
+/** A row group of this size is worth keeping, however few rows it has. */
+const bigGroupBytes = 32 << 20;
 
 const ordered = new Set(['decimal', 'enum', 'fixed']);
 
@@ -158,9 +179,11 @@ const ordered = new Set(['decimal', 'enum', 'fixed']);
 function exactBounds(values: ColumnVector, compare: Compare): [unknown, unknown] {
   let min: unknown;
   let max: unknown;
+  let last: unknown;
   for (let row = 0; row < values.length; row++) {
     const value = values[row];
-    if (value === null || value === undefined) {continue;}
+    if (value === null || value === undefined || value === last) {continue;}
+    last = value;
     if (min === undefined || compare(value, min) < 0) {min = value;}
     if (max === undefined || compare(value, max) > 0) {max = value;}
   }
@@ -183,11 +206,17 @@ export class ParquetFileWriter {
   private readonly metadata: { key: string; value: string }[] = [];
   private readonly file: InstanceType<typeof parquetWriteFile.ParquetWriter>;
   private readonly columns: readonly Column[];
-  private buffer: unknown[][] | undefined;
+  /** Rows that wait for their row group, as the parts that they came in. */
+  private waiting: (readonly ColumnVector[])[] = [];
+  private waitingRows = 0;
+  private groupRows: number | undefined;
   private written = 0;
+  private readonly codec: string;
+  private readonly unsettled: Unsettled[] = [];
 
   constructor(readonly schema: HudiStruct, private readonly options: ParquetWriteOptions) {
-    const { codec, level, pageBytes, dictionary, distinct } = options;
+    const { codec, level, pageBytes, dictionary, distinct, summed } = options;
+    this.codec = codec.toUpperCase();
     const common = {
       'write.parquet.compression-codec': codec, ...(level !== undefined && { 'write.parquet.compression-level': level }),
       'write.parquet.page-size-bytes': String(pageBytes), 'write.parquet.page-version': 'v1',
@@ -199,7 +228,7 @@ export class ParquetFileWriter {
         field, schema: group('root', 'REQUIRED', [elements(name, nullable ? 'OPTIONAL' : 'REQUIRED', type)]),
         properties: !dictionary || distinct.has(name) ? { ...common, [`write.parquet.dict-encoding-enabled.column.${name}`]: 'false' } : common,
         write: valueWriter(type),
-        summary: simple ? { values: 0, nulls: 0, min: undefined, max: undefined, bytes: 0, uncompressedBytes: 0 } : undefined,
+        summary: simple && summed?.has(name) !== false ? { values: 0, nulls: 0, min: undefined, max: undefined, bytes: 0, uncompressedBytes: 0 } : undefined,
       };
     });
     const [root, ...rest] = group(schema.name?.split('.').at(-1) ?? 'hoodie_record', 'REQUIRED', this.columns.map((column) => column.schema.slice(1)));
@@ -211,7 +240,7 @@ export class ParquetFileWriter {
   }
 
   /** Rows given so far. */
-  get rows(): number {return this.written + (this.buffer?.[0]?.length ?? 0);}
+  get rows(): number {return this.written + this.waitingRows;}
 
   /** Bytes of the row groups so far. */
   get size(): number {return this.output.position;}
@@ -219,46 +248,102 @@ export class ParquetFileWriter {
   /** Rows in the row groups so far. */
   get flushedRows(): number {return this.written;}
 
-  /** Adds rows, given by column. */
+  /** Adds rows, given by column. The columns must not change afterwards. */
   append(columns: readonly ColumnVector[], rows: number): void {
-    const { groupRows } = this.options;
+    if (rows === 0) {return;}
+    const { groupRows: limit } = this.options;
+    const groupRows = this.groupRows ??= typeof limit === 'number' ? limit : limit(columns, rows);
     let start = 0;
     while (start < rows) {
-      const waiting = this.buffer?.[0]?.length ?? 0;
-      if (waiting === 0 && rows - start >= groupRows) {
-        this.writeGroup(columns.map((values) => slice(values, start, start + groupRows)), groupRows);
-        start += groupRows;
-        continue;
-      }
-      const end = Math.min(rows, start + groupRows - waiting);
-      const buffer = this.buffer ??= columns.map(() => []);
-      for (const [index, values] of columns.entries()) {
-        const target = buffer[index] as unknown[];
-        for (let row = start; row < end; row++) {target.push(values[row]);}
-      }
+      const end = Math.min(rows, start + groupRows - this.waitingRows);
+      this.waiting.push(columns.map((values) => slice(values, start, end)));
+      this.waitingRows += end - start;
       start = end;
-      if ((buffer[0] as unknown[]).length === groupRows) {this.flush();}
+      if (this.waitingRows === groupRows) {this.flush();}
     }
   }
 
+  /** Whether columns of the file are stored in the way in which this writer does it. */
+  matches(file: ParquetFile): boolean {
+    return this.columns.every(({ field, schema }) => {
+      const [stored, own] = [file.elements(field.name), schema.slice(1)];
+      return stored.length === own.length && own.every((element, index) => isSameElement(element, stored[index] as SchemaElement));
+    });
+  }
+
+  /**
+   * Takes over a row group of a file that matches, without a change to its pages. `changed` has the columns that do get other values.
+   * Returns false if the row group cannot stay as it is, or if it is so small that it should become part of a bigger one.
+   */
+  async copy(file: ParquetFile, group: RowGroupInfo, changed: ReadonlyMap<string, ColumnVector>, signal?: AbortSignal): Promise<boolean> {
+    const { groupRows = usualGroupRows, waitingRows } = this;
+    if (waitingRows > 0 && waitingRows < groupRows / 2 || group.rows < groupRows / 2 && file.bytesOf(group) < bigGroupBytes) {return false;}
+    const kept = this.columns.filter(({ field }) => !changed.has(field.name));
+    const stored = await file.storedColumns(group, new Set(kept.map(({ field }) => field.name)), signal);
+    if (!stored || [...stored.values()].some((chunks) => chunks.some(({ metadata }) => metadata.codec !== this.codec))) {return false;}
+    this.flush();
+    const fragments = this.columns.map((column) => {
+      const { field, summary } = column;
+      const values = changed.get(field.name);
+      if (values) {return encode(column, values, group.rows);}
+      const chunks = stored.get(field.name) ?? [];
+      if (summary) {
+        const known = file.summary(group, field);
+        const statistics = chunks[0]?.metadata.statistics;
+        if (known && statistics?.is_min_value_exact !== false && statistics?.is_max_value_exact !== false) {addSummary(summary, field.type, known);}
+        else {this.unsettled.push({ file, group, field, summary, known });}
+      }
+      return storedFragment(chunks, group.rows);
+    });
+    this.addGroup(fragments, group.rows);
+    return true;
+  }
+
+  /**
+   * Finds the bounds of columns for which the files of copied row groups only have the start of them, or none. This reads the few row groups
+   * that can hold the lowest or the highest value.
+   */
+  async settle(signal?: AbortSignal): Promise<void> {
+    this.flush();
+    for (const { field: { type }, summary } of this.columns) {
+      const groups = this.unsettled.filter((one) => one.summary === summary);
+      if (!summary || groups.length === 0) {continue;}
+      const compare = comparator(type);
+      const read = new Set<Unsettled>();
+      const load = async (one: Unsettled): Promise<void> => {
+        if (read.has(one)) {return;}
+        read.add(one);
+        const [values] = await one.file.readGroup(one.group, [one.field], signal);
+        const [min, max] = exactBounds(values as ColumnVector, compare);
+        addBounds(summary, type, min, max);
+        if (!one.known) {addCounts(summary, { values: one.group.rows, nulls: countNulls(values as ColumnVector), ...one.file.sizes(one.group, one.field.name) });}
+      };
+      for (const one of groups) {if (one.known) {addCounts(summary, one.known);} else {await load(one);}}
+      const cut = groups.filter(({ known }) => known && known.nulls < known.values) as (Unsettled & { known: ColumnSummary })[];
+      for (const one of cut.toSorted((left, right) => compare(left.known.min, right.known.min))) {
+        if (summary.min !== undefined && compare(one.known.min, summary.min) > 0) {break;}
+        await load(one);
+      }
+      for (const one of cut.toSorted((left, right) => compare(right.known.max, left.known.max))) {
+        if (summary.max !== undefined && compare(one.known.max, summary.max) < 0) {break;}
+        await load(one);
+      }
+    }
+    this.unsettled.length = 0;
+  }
+
   private flush(): void {
-    const { buffer } = this;
-    this.buffer = undefined;
-    const rows = buffer?.[0]?.length ?? 0;
-    if (buffer && rows > 0) {this.writeGroup(buffer, rows);}
+    const { waiting, waitingRows } = this;
+    this.waiting = [];
+    this.waitingRows = 0;
+    if (waitingRows > 0) {this.writeGroup(this.columns.map((_, index) => joinVectors(waiting.map((part) => part[index] as ColumnVector), waitingRows)), waitingRows);}
   }
 
   private writeGroup(vectors: readonly ColumnVector[], rows: number): void {
-    const fragments = this.columns.map(({ field, schema, properties, write, summary }, index) => {
-      const values = vectors[index] as ColumnVector;
-      const data = write ? Array.from(values, (value) => value === null || value === undefined ? null : write(value)) : values;
-      const fragment = parquetWriteFragments.encodeColumnFragment({
-        schema, columns: [{ name: field.name, data: data as unknown[] }], count: rows, properties,
-      });
-      for (const chunk of fragment.group.columns) {dropUnsafeBounds(chunk);}
-      if (summary) {summarize(summary, field.type, fragment.group.columns[0] as Chunk, values, rows);}
-      return fragment;
-    });
+    this.addGroup(this.columns.map((column, index) => encode(column, vectors[index] as ColumnVector, rows)), rows);
+  }
+
+  private addGroup(fragments: readonly Fragment[], rows: number): void {
     if (parquetWriteFragments.appendColumnFragments(this.file, fragments, rows, 1n << 62n, true) === undefined) {
       throw invalid('The rows do not fit into one row group');
     }
@@ -277,6 +362,44 @@ export class ParquetFileWriter {
     if (this.written === 0) {typeEmptyRowGroups(bytes);}
     return { bytes, rows: this.written, columns };
   }
+}
+
+function encode({ field, schema, properties, write, summary }: Column, values: ColumnVector, rows: number): Fragment {
+  const data = write ? Array.from(values, (value) => value === null || value === undefined ? null : write(value)) : values;
+  const fragment = parquetWriteFragments.encodeColumnFragment({
+    schema, columns: [{ name: field.name, data: data as unknown[] }], count: rows, properties,
+  });
+  for (const chunk of fragment.group.columns) {dropUnsafeBounds(chunk);}
+  if (summary) {summarize(summary, field.type, fragment.group.columns[0] as Chunk, values, rows);}
+  return fragment;
+}
+
+/** Pages of another file. Its page indexes and filters are at other places there, so they stay behind. */
+function storedFragment(chunks: readonly StoredChunk[], rows: number): Fragment {
+  const bytes = new Uint8Array(chunks.reduce((sum, { bytes: own }) => sum + own.length, 0));
+  let at = 0;
+  const columns = chunks.map(({ bytes: own, start, metadata }): Chunk => {
+    bytes.set(own, at);
+    // Offsets count from the start of a file, where four bytes come before the first page.
+    const move = BigInt(at + 4 - start);
+    at += own.length;
+    const { bloom_filter_offset: _offset, bloom_filter_length: _length, index_page_offset: _index, dictionary_page_offset: dictionary, ...rest } = metadata;
+    return {
+      file_offset: BigInt(start) + move,
+      meta_data: { ...rest, data_page_offset: metadata.data_page_offset + move, ...(dictionary !== undefined && dictionary > 0n && { dictionary_page_offset: dictionary + move }) } as Chunk['meta_data'],
+    };
+  });
+  return {
+    bytes, indexes: [],
+    group: { columns, num_rows: BigInt(rows), total_byte_size: chunks.reduce((sum, { metadata }) => sum + metadata.total_uncompressed_size, 0n), total_compressed_size: BigInt(at) },
+  };
+}
+
+const elementParts = ['name', 'type', 'type_length', 'num_children', 'converted_type', 'scale', 'precision'] as const;
+
+function isSameElement(left: SchemaElement, right: SchemaElement): boolean {
+  return elementParts.every((part) => left[part] === right[part]) && (left.repetition_type ?? 'REQUIRED') === (right.repetition_type ?? 'REQUIRED')
+    && isDeepStrictEqual({ ...left.logical_type }, { ...right.logical_type });
 }
 
 /** Declares the empty list of row groups in a footer as a list of structs. The Parquet library of Rust refuses files that say anything else there. */
@@ -301,20 +424,38 @@ function dropUnsafeBounds({ meta_data: { statistics } }: Chunk): void {
   delete statistics.is_max_value_exact;
 }
 
-function summarize(summary: NonNullable<Column['summary']>, type: HudiType, { meta_data: { statistics, ...meta } }: Chunk, values: ColumnVector, rows: number): void {
-  const nulls = Number(statistics?.null_count ?? 0n);
-  summary.values += rows;
+function addCounts(summary: Totals, { values, nulls, bytes, uncompressedBytes }: Omit<ColumnSummary, 'min' | 'max'>): void {
+  summary.values += values;
   summary.nulls += nulls;
-  summary.bytes += Number(meta.total_compressed_size);
-  summary.uncompressedBytes += Number(meta.total_uncompressed_size);
-  if (nulls === rows) {return;}
-  const read = boundReader(type);
+  summary.bytes += bytes;
+  summary.uncompressedBytes += uncompressedBytes;
+}
+
+function addBounds(summary: Totals, type: HudiType, min: unknown, max: unknown): void {
+  if (min === undefined || max === undefined) {return;}
   const compare = comparator(type);
-  const [min, max] = statistics?.min_value === undefined || statistics.max_value === undefined
-    || statistics.is_min_value_exact === false || statistics.is_max_value_exact === false
-    ? exactBounds(values, compare) : [read(statistics.min_value), read(statistics.max_value)];
   if (summary.min === undefined || compare(min, summary.min) < 0) {summary.min = min;}
   if (summary.max === undefined || compare(max, summary.max) > 0) {summary.max = max;}
+}
+
+function addSummary(summary: Totals, type: HudiType, own: ColumnSummary): void {
+  addCounts(summary, own);
+  addBounds(summary, type, own.min, own.max);
+}
+
+function countNulls(values: ColumnVector): number {
+  let nulls = 0;
+  for (let row = 0; row < values.length; row++) {if (values[row] === null || values[row] === undefined) {nulls++;}}
+  return nulls;
+}
+
+function summarize(summary: Totals, type: HudiType, { meta_data: { statistics, ...meta } }: Chunk, values: ColumnVector, rows: number): void {
+  const nulls = Number(statistics?.null_count ?? 0n);
+  const read = boundReader(type);
+  const [min, max] = nulls === rows ? [] : statistics?.min_value === undefined || statistics.max_value === undefined
+    || statistics.is_min_value_exact === false || statistics.is_max_value_exact === false
+    ? exactBounds(values, comparator(type)) : [read(statistics.min_value), read(statistics.max_value)];
+  addSummary(summary, type, { values: rows, nulls, min, max, bytes: Number(meta.total_compressed_size), uncompressedBytes: Number(meta.total_uncompressed_size) });
 }
 
 /** @internal Codecs by the names that Hudi gives them. */

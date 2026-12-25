@@ -1,6 +1,5 @@
 import { mightHold, openBaseFile } from './base-file.js';
 import { BucketIndex } from './bucket-index.js';
-import { compareUtf8 } from './bytes.js';
 import { statsRange } from './column-range.js';
 import { commitMetadata } from './commit-metadata.js';
 import { HudiCommitConflictError, invalid, UnsupportedHudiFeatureError } from './errors.js';
@@ -8,9 +7,10 @@ import { filesOf } from './file-view.js';
 import type { FileSlice } from './file-view.js';
 import type { IndexDefinitions } from './index-definitions.js';
 import { splitsRecordIndex } from './index-update.js';
+import { recordKeys } from './key-generator.js';
+import { KeyLookup } from './key-lookup.js';
 import { decodeDeletes } from './log-format.js';
 import { scanLogs } from './log-scan.js';
-import { recordKeys } from './key-generator.js';
 import { MetadataPartition } from './metadata-table.js';
 import { mapParallel } from './parallel.js';
 import type { ColumnVector } from './parquet-read.js';
@@ -80,15 +80,15 @@ function keyFields({ config, stored }: SliceSource): HudiField[] {
   return [...new Set(names)].flatMap((name) => fieldOf(stored, name) ?? []);
 }
 
-/** @internal Reads the keys of a slice's rows, a part at a time. */
-export async function* sliceKeys(source: SliceSource, slice: FileSlice, merge: RowMerge | undefined, signal?: AbortSignal): AsyncGenerator<ColumnVector, void, undefined> {
-  for await (const { keys } of keyedRows(source, slice, [], merge, signal)) {yield keys;}
+/** @internal Reads the keys of a slice's rows, a part at a time. Parts without one of the keys in `among` can be left out. */
+export async function* sliceKeys(source: SliceSource, slice: FileSlice, merge: RowMerge | undefined, signal?: AbortSignal, among?: KeyLookup<unknown>): AsyncGenerator<ColumnVector, void, undefined> {
+  for await (const { keys } of keyedRows(source, slice, [], merge, signal, { among })) {yield keys;}
 }
 
 /** @internal Reads some columns of a slice's rows with their keys, a part at a time. A condition can only be about the key columns. */
 export async function* keyedRows(
   source: SliceSource, slice: FileSlice, wanted: readonly HudiField[], merge: RowMerge | undefined, signal?: AbortSignal,
-  only?: Pick<ReaderOptions, 'condition' | 'keys'>,
+  only?: Pick<ReaderOptions, 'condition' | 'keys' | 'among'>,
 ): AsyncGenerator<{ readonly keys: ColumnVector; readonly columns: readonly ColumnVector[] }, void, undefined> {
   const own = keyFields(source);
   const fields = [...own, ...wanted.filter(({ name }) => !own.some((field) => field.name === name))];
@@ -234,33 +234,31 @@ export class RowFinder {
     if (!this.settings.get('hoodie.index.type') && BucketIndex.made(all)) {
       throw invalid('The names of the file groups are those of a bucket index. Set hoodie.index.type=BUCKET and hoodie.bucket.index.num.buckets to what the table was written with');
     }
-    const slices = await this.withinRange(all, maps, partitions !== undefined);
-    const found = await mapParallel(slices, 8, async (slice) => this.search(slice, maps.get(partitions ? slice.partition : '') as KeyMap));
+    const lookups = new Map(Array.from(maps, ([scope, map]) => [scope, new KeyLookup(map)]));
+    const slices = await this.withinRange(all, lookups, partitions !== undefined);
+    const found = await mapParallel(slices, 8, async (slice) => this.search(slice, lookups.get(partitions ? slice.partition : '') as KeyLookup<number | number[]>));
     return this.settle(new Map(slices.flatMap((slice, index) => (found[index] as number[]).length > 0 ? [[slice, found[index] as number[]] as const] : [])), keys, onlyLive);
   }
 
   /** Leaves out slices whose keys are all before or after the wanted ones. */
-  private async withinRange(slices: FileSlice[], maps: ReadonlyMap<string, KeyMap>, byPartition: boolean): Promise<FileSlice[]> {
+  private async withinRange(slices: FileSlice[], lookups: ReadonlyMap<string, KeyLookup<unknown>>, byPartition: boolean): Promise<FileSlice[]> {
     const { metadata, config, stored } = this.snapshot;
-    const candidates = slices.filter(({ partition }) => maps.has(byPartition ? partition : ''));
+    const candidates = slices.filter(({ partition }) => lookups.has(byPartition ? partition : ''));
     const column = config.metaFields ? RECORD_KEY_FIELD : undefined;
     if (!column || !metadata?.has(MetadataPartition.columnStats) || candidates.length === 0) {return candidates;}
     const type = fieldOf(stored, column)?.type ?? 'string';
-    const sorted = new Map(Array.from(maps, ([scope, map]) => [scope, [...map.keys()].sort(compareUtf8)]));
     const stats = await metadata.columnStats(candidates.flatMap(filesOf), [column]);
     return candidates.filter((slice) => {
-      const wanted = sorted.get(byPartition ? slice.partition : '') as string[];
+      const wanted = lookups.get(byPartition ? slice.partition : '') as KeyLookup<unknown>;
       return filesOf(slice).some((file) => {
         const own = stats.get(`${file.partition}/${file.name}`)?.get(column);
         const range = own && statsRange(own, type);
-        if (typeof range?.min !== 'string' || typeof range.max !== 'string') {return true;}
-        const first = wanted[lowerBound(wanted, range.min)];
-        return first !== undefined && compareUtf8(first, range.max) <= 0;
+        return typeof range?.min !== 'string' || typeof range.max !== 'string' || wanted.overlaps(range.min, range.max);
       });
     });
   }
 
-  private async search(slice: FileSlice, wanted: KeyMap): Promise<number[]> {
+  private async search(slice: FileSlice, wanted: KeyLookup<number | number[]>): Promise<number[]> {
     const { snapshot, merge, signal } = this;
     const found = new Set<number>();
     const take = (keys: ColumnVector): void => {
@@ -271,10 +269,10 @@ export class RowFinder {
       }
     };
     // A deleted row in the base file counts: its key comes back with a change to the same file group.
-    if (slice.base && mightHold(await openBaseFile(snapshot.timeline, slice.base, { signal }), wanted.keys(), wanted.size)) {
-      for await (const keys of sliceKeys(snapshot, { ...slice, logs: [] }, merge, signal)) {take(keys);}
+    if (slice.base && mightHold(await openBaseFile(snapshot.timeline, slice.base, { signal }), wanted.entries.keys(), wanted.entries.size)) {
+      for await (const keys of sliceKeys(snapshot, { ...slice, logs: [] }, merge, signal, wanted)) {take(keys);}
     }
-    if (!slice.base || slice.logs.length > 0 && (this.isBucketed || await logsHave(snapshot, slice, 'numInserts', signal))) {for await (const keys of sliceKeys(snapshot, slice, merge, signal)) {take(keys);}}
+    if (!slice.base || slice.logs.length > 0 && (this.isBucketed || await logsHave(snapshot, slice, 'numInserts', signal))) {for await (const keys of sliceKeys(snapshot, slice, merge, signal, wanted)) {take(keys);}}
     return [...found];
   }
 
@@ -321,15 +319,6 @@ export class RowFinder {
 function put<Key>(map: Map<Key, number[]>, key: Key, row: number): void {
   const own = map.get(key);
   if (own) {own.push(row);} else {map.set(key, [row]);}
-}
-
-function lowerBound(sorted: readonly string[], value: string): number {
-  let [low, high] = [0, sorted.length];
-  while (low < high) {
-    const middle = (low + high) >> 1;
-    if (compareUtf8(sorted[middle] as string, value) < 0) {low = middle + 1;} else {high = middle;}
-  }
-  return low;
 }
 
 /** @internal Rejects changes to file groups that a pending clustering is about to replace. */

@@ -11,14 +11,24 @@ import type { HudiStorage } from './storage.js';
 import { decodeUtf8 } from './text.js';
 import { decodeUnscaled, defaultValue, floorDiv, requireConverter, same } from './values.js';
 import type { Convert } from './values.js';
+import { joinVectors } from './vectors.js';
 
 type SchemaElement = parquetTypes.SchemaElement;
 type SchemaTree = parquetTypes.SchemaTree;
 type FileMetaData = parquetTypes.FileMetaData;
 type ColumnData = parquetTypes.ColumnData;
+type ColumnMetaData = parquetTypes.ColumnMetaData;
 
 /** @internal One column of a batch: an array or typed array with null for missing values. */
 export type ColumnVector = ArrayLike<unknown>;
+
+/** @internal The pages of a column in a row group, and what the footer says about them. */
+export interface StoredChunk {
+  readonly bytes: Uint8Array;
+  /** Where the bytes start in the file. */
+  readonly start: number;
+  readonly metadata: Readonly<parquetTypes.ColumnMetaData>;
+}
 
 /** @internal Random access to the bytes of one file. */
 export interface ByteSource {
@@ -229,20 +239,14 @@ function joinChunks(chunks: readonly ColumnData[] | undefined, rows: number, col
     }
     return { rowStart, rowEnd, values: columnData as unknown as ColumnVector };
   });
-  const [first] = parts;
-  if (first && parts.length === 1 && first.rowStart === 0 && first.rowEnd === rows && first.values.length === rows) {return first.values;}
   parts.sort((left, right) => left.rowStart - right.rowStart);
   let next = 0;
-  const wide = parts.every(({ values }) => values instanceof BigInt64Array);
-  const result: unknown[] | BigInt64Array = wide ? new BigInt64Array(rows) : Array<unknown>(rows);
   for (const { rowStart, rowEnd, values } of parts) {
     if (rowStart !== next || values.length !== rowEnd - rowStart) {throw corrupt(`Column ${column} has gaps`);}
     next = rowEnd;
-    if (wide) {(result as BigInt64Array).set(values as BigInt64Array, rowStart); continue;}
-    for (let index = 0; index < values.length; index++) {(result as unknown[])[rowStart + index] = values[index];}
   }
   if (next !== rows) {throw corrupt(`Column ${column} has ${next} rows instead of ${rows}`);}
-  return result as ColumnVector;
+  return joinVectors(parts.map(({ values }) => values), rows);
 }
 
 /** @internal An array that repeats one value, for columns a file does not have. */
@@ -280,14 +284,18 @@ function chunkRange(element: SchemaElement, stored: parquetTypes.Statistics, row
   return low === undefined || high === undefined ? undefined : { min: low, max: high, nulls, values: true };
 }
 
+/** Where the pages of a column are in the file. */
+function chunkBytes({ dictionary_page_offset: dictionary, data_page_offset: data, total_compressed_size: size }: ColumnMetaData): [number, number] {
+  const start = Number(dictionary !== undefined && dictionary > 0n && dictionary < data ? dictionary : data);
+  return [start, start + Number(size)];
+}
+
 /** Bytes that a row group's columns occupy, joined where the gaps between them are small. */
 function plannedRanges(metadata: FileMetaData, group: number, names: ReadonlySet<string>): [number, number][] {
   const ranges: [number, number][] = [];
   for (const { meta_data: column } of metadata.row_groups[group]?.columns ?? []) {
     if (!column || !names.has(column.path_in_schema[0] ?? '')) {continue;}
-    const { dictionary_page_offset: dictionary, data_page_offset: data } = column;
-    const start = Number(dictionary !== undefined && dictionary > 0n && dictionary < data ? dictionary : data);
-    ranges.push([start, start + Number(column.total_compressed_size)]);
+    ranges.push(chunkBytes(column));
   }
   ranges.sort((left, right) => left[0] - right[0]);
   const joined: [number, number][] = [];
@@ -375,6 +383,13 @@ export class ParquetFile {
     };
   }
 
+  /** Bytes that a column takes in a row group. */
+  sizes(group: RowGroupInfo, name: string): { readonly bytes: number; readonly uncompressedBytes: number } {
+    const own = this.metadata.row_groups[group.index]?.columns.filter(({ meta_data: data }) => data?.path_in_schema[0] === name) ?? [];
+    const sum = (part: 'total_compressed_size' | 'total_uncompressed_size'): number => own.reduce((total, { meta_data: data }) => total + Number(data?.[part] ?? 0n), 0);
+    return { bytes: sum('total_compressed_size'), uncompressedBytes: sum('total_uncompressed_size') };
+  }
+
   /** Reads the wanted columns of one row group. Columns the file does not have get their default. */
   async readGroup(group: RowGroupInfo, wanted: readonly HudiField[], signal?: AbortSignal): Promise<ColumnVector[]> {
     const names = new Set(wanted.flatMap((field) => storedField(this.schema, field)?.name ?? []));
@@ -393,25 +408,55 @@ export class ParquetFile {
     });
   }
 
-  private async decode(group: RowGroupInfo, names: ReadonlySet<string>, signal?: AbortSignal): Promise<Map<string, ColumnData[]>> {
-    const { source, physical } = this;
-    const parts = await Promise.all(plannedRanges(physical, group.index, names).map(async ([start, end]) => {
-      const bytes = await source.read(start, Math.min(end, this.footerStart));
+  /** Loads the bytes of some columns of a row group. */
+  private async bytes(group: RowGroupInfo, names: ReadonlySet<string>, signal?: AbortSignal): Promise<(start: number, end: number) => Uint8Array | undefined> {
+    const parts = await Promise.all(plannedRanges(this.physical, group.index, names).map(async ([start, end]) => {
+      const bytes = await this.source.read(start, Math.min(end, this.footerStart));
       return { start, end: start + bytes.length, bytes };
     }));
     signal?.throwIfAborted();
-    const [root, ...elements] = physical.schema;
-    const schema = selectElements(root as SchemaElement, elements, names);
+    return (start, end) => {
+      const part = parts.find((candidate) => candidate.start <= start && end <= candidate.end);
+      return part?.bytes.subarray(start - part.start, end - part.start);
+    };
+  }
+
+  /** What the file's own schema says about a top-level column and the fields in it. */
+  elements(name: string): readonly SchemaElement[] {return selectElements(this.metadata.schema, new Set([name])).slice(1);}
+
+  /** Bytes of a row group, before they were compressed. */
+  bytesOf(group: RowGroupInfo): number {return Number(this.metadata.row_groups[group.index]?.total_byte_size ?? 0n);}
+
+  /** Columns of a row group as they are in the file, by name. Undefined where parts of them are somewhere else. */
+  async storedColumns(group: RowGroupInfo, names: ReadonlySet<string>, signal?: AbortSignal): Promise<ReadonlyMap<string, readonly StoredChunk[]> | undefined> {
+    const chunks = (this.metadata.row_groups[group.index]?.columns ?? []).filter(({ meta_data: data }) => !data || names.has(data.path_in_schema[0] ?? ''));
+    if (chunks.some((chunk) => !chunk.meta_data || chunk.file_path !== undefined || chunk.crypto_metadata || chunk.encrypted_column_metadata)) {return undefined;}
+    const find = await this.bytes(group, names, signal);
+    const result = new Map<string, StoredChunk[]>();
+    for (const { meta_data: data } of chunks) {
+      const metadata = data as ColumnMetaData;
+      const [start, end] = chunkBytes(metadata);
+      const bytes = find(start, end);
+      if (!bytes) {return undefined;}
+      const [name] = metadata.path_in_schema as [string];
+      const own = result.get(name);
+      if (own) {own.push({ start, bytes, metadata });} else {result.set(name, [{ start, bytes, metadata }]);}
+    }
+    return result;
+  }
+
+  private async decode(group: RowGroupInfo, names: ReadonlySet<string>, signal?: AbortSignal): Promise<Map<string, ColumnData[]>> {
+    const { source, physical } = this;
     const stored = physical.row_groups[group.index] as parquetTypes.RowGroup;
+    const find = await this.bytes(group, names, signal);
+    const schema = selectElements(physical.schema, names);
     const columns = stored.columns.filter((column) => names.has(column.meta_data?.path_in_schema[0] ?? ''));
     return parquetReadChunks.readParquetChunks({
       file: {
         byteLength: source.size,
         slice(start: number, end = source.size) {
-          const part = parts.find((candidate) => candidate.start <= start && end <= candidate.end);
-          return part
-            ? toArrayBuffer(part.bytes.subarray(start - part.start, end - part.start))
-            : source.read(start, end).then(toArrayBuffer);
+          const found = find(start, end);
+          return found ? toArrayBuffer(found) : source.read(start, end).then(toArrayBuffer);
         },
       },
       metadata: { ...physical, schema, row_groups: [{ ...stored, columns }], num_rows: stored.num_rows },
@@ -422,7 +467,8 @@ export class ParquetFile {
   }
 }
 
-function selectElements(root: SchemaElement, elements: readonly SchemaElement[], names: ReadonlySet<string>): SchemaElement[] {
+/** The root of a schema with some of the top-level columns. */
+function selectElements([root, ...elements]: readonly SchemaElement[], names: ReadonlySet<string>): SchemaElement[] {
   const result: SchemaElement[] = [];
   let count = 0;
   let cursor = 0;
@@ -435,7 +481,7 @@ function selectElements(root: SchemaElement, elements: readonly SchemaElement[],
       count++;
     }
   }
-  return [{ ...root, num_children: count }, ...result];
+  return [{ ...root as SchemaElement, num_children: count }, ...result];
 }
 
 function convertVector(values: ColumnVector, read: Convert, convert: Convert): ColumnVector {

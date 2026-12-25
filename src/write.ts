@@ -2,7 +2,7 @@ import { BaseFileFormat } from './base-file-write.js';
 import { BucketIndex } from './bucket-index.js';
 import { pendingClusterings } from './conflicts.js';
 import { GroupWriter, NewFiles, RowQueue } from './data-writer.js';
-import type { ChangedGroup, Edits, StoredBatch } from './data-writer.js';
+import type { ChangedGroup, Edits, Probe, RewriteOptions, StoredBatch } from './data-writer.js';
 import type { AddedKeys, Draft, RemovedKeys, WrittenFile } from './draft.js';
 import { invalid } from './errors.js';
 import { groupKey, pendingCompactions } from './file-view.js';
@@ -10,6 +10,7 @@ import type { FileSlice } from './file-view.js';
 import { statisticsFields } from './index-update.js';
 import { keyGenerator } from './key-generator.js';
 import type { KeyGenerator } from './key-generator.js';
+import { KeyLookup } from './key-lookup.js';
 import { Merger } from './merge.js';
 import type { Change } from './merge.js';
 import { MetadataPartition } from './metadata-table.js';
@@ -60,10 +61,10 @@ export class TableWriter {
   ) {
     const { settings, config, snapshot, definitions, signal } = transaction;
     const { schema } = snapshot;
-    this.format = new BaseFileFormat(settings, schema);
+    this.format = new BaseFileFormat(settings, schema, statisticsFields(config, schema, definitions, settings));
     this.generator = keyGenerator(config, schema.fields, settings.get);
     this.hasRecordIndex = config.writtenMetadataPartitions.includes(MetadataPartition.recordIndex);
-    this.groups = new GroupWriter(transaction, this.format, merge, statisticsFields(config, schema, definitions, settings));
+    this.groups = new GroupWriter(transaction, this.format, merge);
     this.buckets = index.kind === 'buckets' ? new BucketIndex(settings) : undefined;
     const { buckets } = this;
     this.fresh = new NewFiles(transaction, this.format, this.hasRecordIndex, buckets && ((key) => BucketIndex.prefix(buckets.bucketOf(key))));
@@ -100,9 +101,9 @@ export class TableWriter {
     return batch.deleted.has(row) ? { ...own, deleted: true } : own;
   }
 
-  private async rewrite(slice: FileSlice, edit: (batch: StoredBatch) => Edits, rows?: Parameters<GroupWriter['rewrite']>[2]): Promise<void> {
+  private async rewrite(slice: FileSlice, edit: (batch: StoredBatch) => Edits, options?: RewriteOptions): Promise<void> {
     this.touched.add(groupKey(slice.partition, slice.fileId));
-    this.take(slice, await this.groups.rewrite(slice, edit, rows));
+    this.take(slice, await this.groups.rewrite(slice, edit, options));
   }
 
   private take({ partition, fileId }: FileSlice, changed: ChangedGroup | undefined): void {
@@ -118,25 +119,31 @@ export class TableWriter {
   /** Rewrites a group with the rules of the table. Rows whose key is not in the group come at its end. */
   private rewriteMerged(slice: FileSlice, batch: WriteBatch, { rows, removals }: GroupEdit, queue: RowQueue | undefined): Promise<void> {
     const { storedMerger } = this;
-    const edits = new Map(rows.map((row) => [batch.keys[row] as string, row]));
+    const edits = new Map<string, number | null>(Array.from(removals, (key) => [key, null]));
+    for (const row of rows) {edits.set(batch.keys[row] as string, row);}
+    const lookup = new KeyLookup(edits);
     const left = new Set(rows);
+    const probe: Probe = edits.size === 0 ? { touches: () => false } : {
+      among: lookup,
+      touches: ({ rows: count, keys }) => {
+        for (let at = 0; at < count; at++) {if (lookup.get(keys[at] as string) !== undefined) {return true;}}
+        return false;
+      },
+    };
     return this.rewrite(slice, ({ rows: count, columns, keys }) => {
       const changed = new Map<number, readonly unknown[] | null>();
-      if (edits.size === 0 && removals.size === 0) {return changed;}
+      if (edits.size === 0) {return changed;}
       for (let at = 0; at < count; at++) {
-        const key = keys[at] as string;
-        const row = edits.get(key);
-        if (row === undefined) {
-          if (removals.has(key)) {changed.set(at, null);}
-          continue;
-        }
+        const row = lookup.get(keys[at] as string);
+        if (row === undefined) {continue;}
+        if (row === null) {changed.set(at, null); continue;}
         left.delete(row);
         const older = columns.map((column) => column[at]);
         const result = storedMerger.apply(older, this.change(batch, row, slice.partition));
         if (result !== older) {changed.set(at, result);}
       }
       return changed;
-    }, { queue, rest: () => new RowQueue(batch, [...left].filter((row) => !batch.deleted.has(row))) });
+    }, { queue, probe, rest: () => new RowQueue(batch, [...left].filter((row) => !batch.deleted.has(row))) });
   }
 
   /** Appends changes to a group's log. */
@@ -276,7 +283,7 @@ export class TableWriter {
     const lost = new Set<number>();
     const moved: number[] = [];
     await mapParallel([...away], parallelFiles, async ([slice, rows]) => {
-      const wanted = new Map(rows.map((row) => [batch.keys[row] as string, row]));
+      const wanted = new KeyLookup(new Map(rows.map((row) => [batch.keys[row] as string, row])));
       for await (const { rows: count, columns, keys } of groups.read(slice)) {
         for (let at = 0; at < count; at++) {
           const key = keys[at] as string;
@@ -301,12 +308,12 @@ export class TableWriter {
   checkReplaceable(slices: readonly FileSlice[]): void {checkNotClustering(slices, this.clustering);}
 
   /** Takes rows with a condition out of a group, or changes them. `edit` gets the rows of the merged group. */
-  async editGroup(slice: FileSlice, edit: (batch: StoredBatch) => Edits): Promise<void> {
+  async editGroup(slice: FileSlice, edit: (batch: StoredBatch) => Edits, probe?: Probe): Promise<void> {
     checkNotClustering([slice], this.clustering);
     if (this.compacting.has(groupKey(slice.partition, slice.fileId))) {
       throw invalid(`A compaction of the file group ${slice.fileId} is pending. Run it before this change, which rewrites the group`);
     }
-    await this.rewrite(slice, edit);
+    await this.rewrite(slice, edit, { probe });
   }
 
   /** Finds rows of a batch that others wrote since the write began. */

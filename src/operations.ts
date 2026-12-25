@@ -1,3 +1,4 @@
+import type { Probe } from './data-writer.js';
 import type { Draft } from './draft.js';
 import { HudiError, invalid } from './errors.js';
 import type { FileSlice } from './file-view.js';
@@ -284,6 +285,18 @@ async function matching(
   return { slices: await snapshot.slices({ signal }), test: (columns) => (row) => where(build(columns.slice(offset), row)) };
 }
 
+/** Finds the row groups where the filter holds for a row, by the columns that it is about. */
+function probeOf({ condition }: Matching): Probe | undefined {
+  return condition && {
+    columns: condition.columns,
+    touches: ({ rows, columns }, fields) => {
+      const matches = condition.tester(fields)(columns);
+      for (let row = 0; row < rows; row++) {if (matches(row)) {return true;}}
+      return false;
+    },
+  };
+}
+
 /** Whether a slice has a row for which the filter holds. */
 async function hasMatch(snapshot: Snapshot, slice: FileSlice, { condition, keys }: Matching, merge: RowMerge | undefined, signal: AbortSignal | undefined): Promise<boolean> {
   if (!condition) {return true;}
@@ -299,6 +312,7 @@ async function deleteWhere(
   const { groups } = writer;
   const found = await matching(context, transaction, where, groups.stored);
   const { slices, test } = found;
+  const probe = probeOf(found);
   const appends = config.type === 'merge-on-read';
   await mapParallel(slices, 4, async (slice) => {
     if (!appends) {
@@ -308,7 +322,7 @@ async function deleteWhere(
         const gone = new Map<number, null>();
         for (let row = 0; row < rows; row++) {if (matches(row)) {gone.set(row, null);}}
         return gone;
-      });
+      }, probe);
       return;
     }
     const removals = new Set<string>();
@@ -351,6 +365,7 @@ export async function update(context: WriteContext, { where, values: given, ...o
     const { groups, fields, generator } = writer;
     const found = await matching(context, transaction, where, groups.stored);
     const { slices, test } = found;
+    const probe = probeOf(found);
     const read = changeReader(snapshot.schema);
     const fixed = typeof given === 'function' ? undefined : read(given);
     const build = rowBuilder(fields);
@@ -407,7 +422,7 @@ export async function update(context: WriteContext, { where, values: given, ...o
           edits.set(row, isHere && !writer.isDelete(values) ? [...columns.slice(0, groups.metaWidth).map((column) => column[row]), ...values] : null);
         }
         return edits;
-      });
+      }, probe);
     });
     await writer.write(batch, new Map(), moved);
     return writer.draft({ clashes: writer.clashes(batch, moved) });

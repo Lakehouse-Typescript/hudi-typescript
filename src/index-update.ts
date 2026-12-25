@@ -5,7 +5,7 @@ import type { StatsVersion } from './column-stats.js';
 import { statFileName } from './conflicts.js';
 import { statsVersion } from './create-table.js';
 import type { Draft, MovedColumn, WrittenFile } from './draft.js';
-import { UnsupportedHudiFeatureError } from './errors.js';
+import { corrupt, UnsupportedHudiFeatureError } from './errors.js';
 import { parseDataFile } from './file-names.js';
 import type { BaseFile, LogFile } from './file-names.js';
 import { filesOf, groupKey } from './file-view.js';
@@ -155,8 +155,9 @@ function summaryOf({ columns, stat }: WrittenFile, { type }: HudiField, source: 
   if (!source) {return undefined;}
   const own = columns.get(source.name);
   if (own) {return changedSummary(own, source.type, type);}
+  if (!stat.logFiles) {throw corrupt(`Nothing is known about the column ${source.name} of ${stat.path}`);}
   // A log file that only takes rows away has no values.
-  return stat.logFiles ? undefined : { min: undefined, max: undefined, values: 0, nulls: 0, bytes: 0, uncompressedBytes: 0 };
+  return undefined;
 }
 
 function columnRecords({ draft, fields, now, sourceOf, definitions }: IndexUpdate): Map<string, MetadataRecord> {
