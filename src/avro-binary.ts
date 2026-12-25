@@ -98,6 +98,7 @@ export class BinaryWriter {
     this.view = new DataView(this.bytes.buffer);
   }
 
+  /** Makes room and returns where it starts. Runs before `bytes` or `view` are looked at, since it may replace them. */
   private grow(length: number): number {
     const start = this.length;
     const end = start + length;
@@ -111,17 +112,32 @@ export class BinaryWriter {
     return start;
   }
 
-  byte(value: number): void {this.bytes[this.grow(1)] = value;}
+  byte(value: number): void {
+    const start = this.grow(1);
+    this.bytes[start] = value;
+  }
 
-  int32(value: number): void {this.view.setInt32(this.grow(4), value);}
+  int32(value: number): void {
+    const start = this.grow(4);
+    this.view.setInt32(start, value);
+  }
 
   setInt32(offset: number, value: number): void {this.view.setInt32(offset, value);}
 
-  int64(value: bigint): void {this.view.setBigInt64(this.grow(8), value);}
+  int64(value: bigint): void {
+    const start = this.grow(8);
+    this.view.setBigInt64(start, value);
+  }
 
-  float(value: number): void {this.view.setFloat32(this.grow(4), value, true);}
+  float(value: number): void {
+    const start = this.grow(4);
+    this.view.setFloat32(start, value, true);
+  }
 
-  double(value: number): void {this.view.setFloat64(this.grow(8), value, true);}
+  double(value: number): void {
+    const start = this.grow(8);
+    this.view.setFloat64(start, value, true);
+  }
 
   int(value: number): void {
     let rest = value >= 0 ? value * 2 : -value * 2 - 1;
