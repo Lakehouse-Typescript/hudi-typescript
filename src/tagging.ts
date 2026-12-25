@@ -5,8 +5,8 @@ import { commitMetadata } from './commit-metadata.js';
 import { HudiCommitConflictError, invalid, UnsupportedHudiFeatureError } from './errors.js';
 import { filesOf } from './file-view.js';
 import type { FileSlice } from './file-view.js';
+import { splitsRecordIndex } from './index-definitions.js';
 import type { IndexDefinitions } from './index-definitions.js';
-import { splitsRecordIndex } from './index-update.js';
 import { recordKeys } from './key-generator.js';
 import { KeyLookup } from './key-lookup.js';
 import { decodeDeletes } from './log-format.js';
@@ -19,6 +19,7 @@ import type { HudiField } from './schema.js';
 import type { ReaderOptions, RowMerge, SliceSource } from './scan.js';
 import { sliceReader } from './scan.js';
 import type { Settings } from './settings.js';
+import type { PlacedBatch } from './slice-reader.js';
 import type { FileIds, SliceQuery, Snapshot } from './snapshot.js';
 import type { TableConfig } from './table-config.js';
 
@@ -89,13 +90,13 @@ export async function* sliceKeys(source: SliceSource, slice: FileSlice, merge: R
 export async function* keyedRows(
   source: SliceSource, slice: FileSlice, wanted: readonly HudiField[], merge: RowMerge | undefined, signal?: AbortSignal,
   only?: Pick<ReaderOptions, 'condition' | 'keys' | 'among'>,
-): AsyncGenerator<{ readonly keys: ColumnVector; readonly columns: readonly ColumnVector[] }, void, undefined> {
+): AsyncGenerator<{ readonly keys: ColumnVector; readonly columns: readonly ColumnVector[] } & Pick<PlacedBatch, 'placeOf'>, void, undefined> {
   const own = keyFields(source);
   const fields = [...own, ...wanted.filter(({ name }) => !own.some((field) => field.name === name))];
   const keys = keyColumn(source.config, own);
   const slots = wanted.map(({ name }) => fields.findIndex((field) => field.name === name));
-  for await (const { rows, columns } of sliceReader(source, fields, { ...only, merge, signal }).read(slice)) {
-    yield { keys: keys(columns, rows), columns: slots.map((slot) => columns[slot] as ColumnVector) };
+  for await (const { rows, columns, placeOf } of sliceReader(source, fields, { ...only, merge, signal }).read(slice)) {
+    yield { keys: keys(columns, rows), columns: slots.map((slot) => columns[slot] as ColumnVector), placeOf };
   }
 }
 
@@ -118,8 +119,14 @@ export async function keysDeletedInLogs({ storage, timeline, until }: Snapshot, 
   return keys;
 }
 
+/** @internal Stands for the place of a key that several rows of a base file have. */
+export const severalPlaces = -1;
+
 /** @internal Finds rows by their keys. */
 export class RowFinder {
+  /** Where the base files of a table that merges on read have the keys that were looked for, unless an index knew the file group. */
+  readonly places = new Map<FileSlice, ReadonlyMap<string, number>>();
+
   constructor(
     private readonly snapshot: Snapshot, private readonly settings: Settings, private readonly definitions: IndexDefinitions,
     private readonly merge: RowMerge | undefined, private readonly signal: AbortSignal | undefined,
@@ -261,16 +268,22 @@ export class RowFinder {
   private async search(slice: FileSlice, wanted: KeyLookup<number | number[]>): Promise<number[]> {
     const { snapshot, merge, signal } = this;
     const found = new Set<number>();
-    const take = (keys: ColumnVector): void => {
+    const places = slice.base && snapshot.config.type === 'merge-on-read' ? new Map<string, number>() : undefined;
+    if (places) {this.places.set(slice, places);}
+    const take = (keys: ColumnVector, placeOf?: (row: number) => number): void => {
       for (let row = 0; row < keys.length; row++) {
         const match = wanted.get(keys[row] as string);
         if (match === undefined) {continue;}
+        if (places && placeOf) {
+          const key = keys[row] as string;
+          places.set(key, places.has(key) ? severalPlaces : placeOf(row));
+        }
         if (typeof match === 'number') {found.add(match);} else {for (const one of match) {found.add(one);}}
       }
     };
     // A deleted row in the base file counts: its key comes back with a change to the same file group.
     if (slice.base && mightHold(await openBaseFile(snapshot.timeline, slice.base, { signal }), wanted.entries.keys(), wanted.entries.size)) {
-      for await (const keys of sliceKeys(snapshot, { ...slice, logs: [] }, merge, signal, wanted)) {take(keys);}
+      for await (const { keys, placeOf } of keyedRows(snapshot, { ...slice, logs: [] }, [], merge, signal, { among: wanted })) {take(keys, placeOf);}
     }
     if (!slice.base || slice.logs.length > 0 && (this.isBucketed || await logsHave(snapshot, slice, 'numInserts', signal))) {for await (const keys of sliceKeys(snapshot, slice, merge, signal, wanted)) {take(keys);}}
     return [...found];

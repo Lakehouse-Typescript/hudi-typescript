@@ -16,7 +16,7 @@ import { rowBuilder, rowReader } from './row-values.js';
 import { sliceReader } from './scan.js';
 import type { RowMerge } from './scan.js';
 import type { Row } from './schema-builder.js';
-import { fieldOf, sameType } from './schema.js';
+import { fieldOf, RECORD_KEY_FIELD, sameType } from './schema.js';
 import type { HudiField, HudiStruct } from './schema.js';
 import { takeSettings } from './settings.js';
 import type { HudiSettings } from './settings.js';
@@ -311,26 +311,35 @@ async function deleteWhere(
   const { snapshot, config } = transaction;
   const { groups } = writer;
   const found = await matching(context, transaction, where, groups.stored);
-  const { slices, test } = found;
+  const { slices, test, condition } = found;
   const probe = probeOf(found);
+  const names = condition && new Set([...condition.columns, RECORD_KEY_FIELD, ...config.recordKeyFields.map((name) => name.split('.')[0])]);
+  const needed = names ? groups.stored.filter(({ name }) => names.has(name)) : groups.stored;
+  const rewritten = async (slice: FileSlice): Promise<void> => writer.editGroup(slice, ({ rows, columns }) => {
+    const matches = (test as Test)(columns);
+    const gone = new Map<number, null>();
+    for (let row = 0; row < rows; row++) {if (matches(row)) {gone.set(row, null);}}
+    return gone;
+  }, probe);
   const appends = config.type === 'merge-on-read';
   await mapParallel(slices, 4, async (slice) => {
     if (!appends) {
-      if (!await hasMatch(snapshot, slice, found, context.merge, signal)) {return;}
-      await writer.editGroup(slice, ({ rows, columns }) => {
-        const matches = (test as Test)(columns);
-        const gone = new Map<number, null>();
-        for (let row = 0; row < rows; row++) {if (matches(row)) {gone.set(row, null);}}
-        return gone;
-      }, probe);
+      if (await hasMatch(snapshot, slice, found, context.merge, signal)) {await rewritten(slice);}
       return;
     }
-    const removals = new Set<string>();
-    for await (const { rows, columns, keys } of groups.read(slice)) {
-      const matches = (test as Test)(columns);
-      for (let row = 0; row < rows; row++) {if (matches(row)) {removals.add(keys[row] as string);}}
+    const removals: string[] = [];
+    const places: number[] = [];
+    for await (const { rows, columns, keys, placeOf } of groups.read(slice, needed, found)) {
+      const matches = condition ? undefined : (test as Test)(columns);
+      for (let row = 0; row < rows; row++) {
+        if (matches && !matches(row)) {continue;}
+        removals.push(keys[row] as string);
+        if (placeOf) {places.push(placeOf(row));}
+      }
     }
-    if (removals.size > 0) {await writer.write(new WriteBatch(writer.fields), new Map([[slice, { rows: [], removals }]]), []);}
+    if (removals.length === 0) {return;}
+    const changes = { rows: [], removals, places: places.length === removals.length ? { rows: [], removals: places } : undefined };
+    if (!await writer.logRows(slice, new WriteBatch(writer.fields), changes)) {await rewritten(slice);}
   });
   return writer.draft();
 }
@@ -388,23 +397,29 @@ export async function update(context: WriteContext, { where, values: given, ...o
     const partitionOf = (values: readonly unknown[]): string => config.partitionSpec.length === 0 ? '' : generator.partition(values.map((value) => [value]), 0);
     /** Appends the changes to the log of a slice, unless a log cannot express them. */
     const logged = async (slice: FileSlice): Promise<boolean> => {
-      const changed: { readonly key: string; readonly values: readonly unknown[]; readonly partition: string }[] = [];
-      for await (const { rows, columns, keys } of groups.read(slice)) {
-        const matches = test?.(columns);
+      const changed: { readonly key: string; readonly values: readonly unknown[]; readonly partition: string; readonly place: number | undefined }[] = [];
+      for await (const { rows, columns, keys, placeOf } of groups.read(slice, groups.stored, found)) {
+        const matches = found.condition ? undefined : test?.(columns);
         for (let row = 0; row < rows; row++) {
           if (matches && !matches(row)) {continue;}
           const values = change(columns, row);
           const partition = partitionOf(values);
           if (partition === slice.partition && writer.losesTo(values, columns.slice(groups.metaWidth).map((column) => column[row]))) {return false;}
-          changed.push({ key: keys[row] as string, values, partition });
+          changed.push({ key: keys[row] as string, values, partition, place: placeOf?.(row) });
         }
       }
-      const own: GroupEdit = { rows: [], removals: new Set() };
-      for (const { key, values, partition } of changed) {
+      if (changed.length === 0) {return true;}
+      const own = { rows: [] as number[], removals: [] as string[] };
+      const places = { rows: [] as number[], removals: [] as number[] };
+      const away: number[] = [];
+      for (const { key, values, partition, place = 0 } of changed) {
+        const isHere = partition === slice.partition;
         const at = batch.push(values, key, partition);
-        if (partition === slice.partition) {own.rows.push(at);} else {own.removals.add(key); moved.push(at);}
+        if (isHere) {own.rows.push(at);} else {own.removals.push(key); away.push(at);}
+        (isHere ? places.rows : places.removals).push(place);
       }
-      if (changed.length > 0) {await writer.write(batch, new Map([[slice, own]]), []);}
+      if (!await writer.logRows(slice, batch, { ...own, places: changed.every(({ place }) => place !== undefined) ? places : undefined })) {return false;}
+      moved.push(...away);
       return true;
     };
     await mapParallel(slices, 4, async (slice) => {

@@ -26,13 +26,35 @@ import type { HudiStorage } from './storage.js';
 import type { MergeRules, TableConfig } from './table-config.js';
 import type { Timeline } from './timeline.js';
 import { defaultValue } from './values.js';
-import { editRows } from './vectors.js';
+import { editRows, pickRows } from './vectors.js';
 
 /** @internal Rows as one array per column. */
 export interface Batch {
   readonly rows: number;
   readonly columns: readonly ColumnVector[];
 }
+
+/** Gives the place of a row in the base file. */
+type PlaceOf = (row: number) => number;
+
+/** @internal Stands for the place of a row that is in no base file. */
+export const noPlace = -2;
+
+/** @internal Rows of a slice. */
+export interface PlacedBatch extends Batch {
+  /** Where the rows are in the base file. Undefined if the log names rows by their keys only. */
+  readonly placeOf?: PlaceOf | undefined;
+}
+
+/** Some rows of a batch. */
+interface Selected extends Batch {
+  /** Where they were in it, unless all of them are here. */
+  readonly kept?: ArrayLike<number>;
+}
+
+/** The places of the rows that are left. */
+const placesOf = (placeOf: PlaceOf | undefined, kept: ArrayLike<number> | undefined): PlaceOf | undefined =>
+  placeOf && kept ? (row) => placeOf(kept[row] as number) : placeOf;
 
 /** @internal How to read the slices of a table. */
 export interface SlicePlan {
@@ -138,14 +160,14 @@ export class SliceReader {
   }
 
   /** Yields the plan's columns, for the rows that match its condition. */
-  async* read(slice: FileSlice): AsyncGenerator<Batch, void, undefined> {
+  async* read(slice: FileSlice): AsyncGenerator<PlacedBatch, void, undefined> {
     const { matches, plan } = this;
     const width = plan.columns.length;
     for await (const merged of this.merged(slice)) {
-      const { rows, columns } = this.written(merged);
+      const { rows, columns, kept } = this.written(merged);
       const batch = { rows, columns: columns.length === width ? columns : columns.slice(0, width) };
-      const kept = matches ? selectRows(batch, matches(batch.columns)) : batch;
-      if (kept.rows > 0) {yield kept;}
+      const found: Selected = matches ? selectRows(batch, matches(batch.columns)) : batch;
+      if (found.rows > 0) {yield { rows: found.rows, columns: found.columns, placeOf: placesOf(placesOf(merged.placeOf, kept), found.kept) };}
     }
   }
 
@@ -210,10 +232,13 @@ export class SliceReader {
     }
   }
 
-  private async* merged(slice: FileSlice): AsyncGenerator<Batch, void, undefined> {
+  private async* merged(slice: FileSlice): AsyncGenerator<PlacedBatch, void, undefined> {
     const { plan } = this;
     if (slice.logs.length === 0) {
-      if (slice.base) {yield* this.readBase(slice.base, plan.within ? this.required : plan.columns, 'rows', plan.keys);}
+      if (!slice.base) {return;}
+      for await (const { start, rows, columns } of this.readBase(slice.base, plan.within ? this.required : plan.columns, 'rows', plan.keys)) {
+        yield { rows, columns, placeOf: (row) => start + row };
+      }
       return;
     }
     const { changes, merger, positional, complete, partial } = await this.changes(slice);
@@ -225,15 +250,18 @@ export class SliceReader {
       const lookup = positional ? undefined : new KeyLookup(changes as Map<string, Change>);
       const find = (key: string | number): Change | undefined => lookup ? lookup.get(key as string) : changes.get(key);
       for await (const found of this.readBase(slice.base, changes.size > 0 || plan.within ? this.required : plan.columns, pruning, keys)) {
-        const batch = complete ? found : { start: found.start, ...this.written(found) };
-        yield changes.size === 0 ? batch : this.mergeBatch(batch, changes, find, merger, positional ? (_, row) => batch.start + row : keyOf);
+        const batch: Selected = complete ? found : this.written(found);
+        const placeOf = positional ? placesOf((row) => found.start + row, batch.kept) : undefined;
+        if (changes.size === 0) {yield { rows: batch.rows, columns: batch.columns, placeOf }; continue;}
+        const { rows, columns, kept } = this.mergeBatch(batch, changes, find, merger, placeOf ? (_, row) => placeOf(row) : keyOf);
+        yield { rows, columns, placeOf: placesOf(placeOf, kept) };
       }
     }
-    yield* this.leftovers(changes);
+    for (const batch of this.leftovers(changes)) {yield { ...batch, placeOf: positional ? () => noPlace : undefined };}
   }
 
   /** The rows that the plan's commits wrote. */
-  private written(batch: Batch): Batch {
+  private written(batch: Batch): Selected {
     const { within } = this.plan;
     const commits = batch.columns[this.commitSlot];
     return within && commits ? selectRows(batch, (row) => within(String(commits[row]))) : batch;
@@ -316,7 +344,7 @@ export class SliceReader {
     const complete = !within || partial;
     if (within && complete) {blocks = await scanLogs(storage, slice.logs, { timeline, until, signal });}
     // Positions name single rows, which matters where the base file has a key more than once.
-    const positional = complete && blocks.length > 0 && blocks.every(({ block }) => hasPositions(block, slice.base));
+    const positional = blocks.every(({ block }) => hasPositions(block, slice.base));
     for (const { block, instant } of blocks) {
       const content = await block.content();
       const positions = positional ? decodePositions(block.header.get(Header.recordPositions) ?? '') : undefined;
@@ -395,7 +423,7 @@ export class SliceReader {
     throw new UnsupportedHudiFeatureError(`Log blocks in the ${block.kind} format cannot be read`);
   }
 
-  private mergeBatch(batch: Batch, changes: Map<string | number, Change>, find: (key: string | number) => Change | undefined, merger: Merger, keyOf: KeyOf): Batch {
+  private mergeBatch(batch: Batch, changes: Map<string | number, Change>, find: (key: string | number) => Change | undefined, merger: Merger, keyOf: KeyOf): Selected {
     const { rows, columns } = batch;
     const width = this.required.length;
     const wanted = columns.slice(0, this.outputWidth);
@@ -463,9 +491,9 @@ function columnRanges(file: StoredRows, group: RowGroupInfo, fields: readonly Hu
 }
 
 /** @internal Keeps the rows for which the test holds. */
-export function selectRows({ rows, columns }: Batch, test: (row: number) => boolean): Batch {
+export function selectRows({ rows, columns }: Batch, test: (row: number) => boolean): Selected {
   const kept: number[] = [];
   for (let row = 0; row < rows; row++) {if (test(row)) {kept.push(row);}}
   if (kept.length === rows) {return { rows, columns };}
-  return { rows: kept.length, columns: columns.map((vector) => kept.map((row) => vector[row])) };
+  return { rows: kept.length, columns: columns.map((vector) => pickRows(vector, kept)), kept };
 }

@@ -2,7 +2,7 @@ import { BaseFileFormat } from './base-file-write.js';
 import { BucketIndex } from './bucket-index.js';
 import { pendingClusterings } from './conflicts.js';
 import { GroupWriter, NewFiles, RowQueue } from './data-writer.js';
-import type { ChangedGroup, Edits, Probe, RewriteOptions, StoredBatch } from './data-writer.js';
+import type { ChangedGroup, Edits, LogChanges, Probe, RewriteOptions, StoredBatch } from './data-writer.js';
 import type { AddedKeys, Draft, RemovedKeys, WrittenFile } from './draft.js';
 import { invalid } from './errors.js';
 import { groupKey, pendingCompactions } from './file-view.js';
@@ -20,7 +20,8 @@ import { customMerge } from './scan.js';
 import type { RowMerge } from './scan.js';
 import { RECORD_KEY_FIELD } from './schema.js';
 import type { HudiField } from './schema.js';
-import { checkNotClustering, chooseIndex, keysDeletedInLogs, logsHave, RowFinder, sliceKeys } from './tagging.js';
+import { noPlace } from './slice-reader.js';
+import { checkNotClustering, chooseIndex, keysDeletedInLogs, logsHave, RowFinder, severalPlaces, sliceKeys } from './tagging.js';
 import type { IndexChoice } from './tagging.js';
 import type { Transaction } from './transaction.js';
 import type { WriteBatch } from './write-batch.js';
@@ -51,6 +52,8 @@ export class TableWriter {
   /** Merges rows of a file, which have the meta columns in front. */
   private readonly storedMerger: Merger;
   private readonly hasRecordIndex: boolean;
+  /** Whether log files say where the rows are that they change. */
+  private readonly usesPlaces: boolean;
   /** Groups that got a file already. A commit has one for each at most. */
   private readonly touched = new Set<string>();
   private rowsWritten = 0;
@@ -64,6 +67,7 @@ export class TableWriter {
     this.format = new BaseFileFormat(settings, schema, statisticsFields(config, schema, definitions, settings));
     this.generator = keyGenerator(config, schema.fields, settings.get);
     this.hasRecordIndex = config.writtenMetadataPartitions.includes(MetadataPartition.recordIndex);
+    this.usesPlaces = settings.flag('hoodie.write.record.positions', true);
     this.groups = new GroupWriter(transaction, this.format, merge);
     this.buckets = index.kind === 'buckets' ? new BucketIndex(settings) : undefined;
     const { buckets } = this;
@@ -147,20 +151,68 @@ export class TableWriter {
   }
 
   /** Appends changes to a group's log. */
-  private async log(slice: FileSlice, batch: WriteBatch, { rows, removals }: GroupEdit): Promise<void> {
+  private async log(slice: FileSlice, batch: WriteBatch, changes: LogChanges): Promise<void> {
     const { partition, fileId } = slice;
+    const { rows, removals } = changes;
     this.touched.add(groupKey(partition, fileId));
     const gone = this.hasRecordIndex ? await this.deletedKeys(slice, batch, rows) : [];
-    this.files.push(await this.groups.append(slice, batch, rows, removals));
+    this.files.push(await this.groups.append(slice, batch, changes));
     if (this.hasRecordIndex) {
-      if (removals.size > 0 || gone.length > 0) {this.removed.push({ partition, keys: [...removals, ...gone] });}
+      if (removals.length > 0 || gone.length > 0) {this.removed.push({ partition, keys: [...removals, ...gone] });}
       // Other ways to find rows can bring a deleted key back, which the index does not have any more.
       if (this.index.kind !== 'records') {
         const keys = rows.filter((row) => !batch.deleted.has(row)).map((row) => batch.keys[row] as string);
         if (keys.length > 0) {this.added.push({ partition, fileId, keys });}
       }
     }
-    this.report(this.files.length, rows.length + removals.size);
+    this.report(this.files.length, rows.length + removals.length);
+  }
+
+  /** Whether live rows of a group share one of these keys. Without keys, whether any rows of its base file share one. */
+  private async hasTwins(slice: FileSlice, keys?: readonly string[]): Promise<boolean> {
+    const { transaction: { snapshot, signal }, merge } = this;
+    const seen = new Set<string>();
+    const among = keys && new KeyLookup(new Map(keys.map((key) => [key, true])));
+    for await (const own of sliceKeys(snapshot, among ? slice : { ...slice, logs: [] }, merge, signal, among)) {
+      for (let at = 0; at < own.length; at++) {
+        const key = own[at] as string;
+        if (among && !among.get(key)) {continue;}
+        if (seen.has(key)) {return true;}
+        seen.add(key);
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Appends changes to single rows to a group's log. Returns false, and leaves the group alone, if that takes a new base file: most readers
+   * find the row of a change by its key, so a log cannot be about rows that share theirs with others.
+   */
+  async logRows(slice: FileSlice, batch: WriteBatch, changes: LogChanges): Promise<boolean> {
+    checkNotClustering([slice], this.clustering);
+    const keys = [...changes.removals, ...changes.rows.map((row) => batch.keys[row] as string)];
+    return !await this.hasTwins(slice, keys) && this.logPlaced(slice, batch, changes);
+  }
+
+  /** Appends changes to the rows with some keys. Returns false where that takes a new base file. */
+  private async logKeys(slice: FileSlice, batch: WriteBatch, { rows, removals: gone }: GroupEdit): Promise<boolean> {
+    const removals = [...gone];
+    const known = this.finder.places.get(slice);
+    if (!known) {
+      await this.log(slice, batch, { rows, removals });
+      return true;
+    }
+    const find = (key: string): number => known.get(key) ?? noPlace;
+    const places = { rows: rows.map((row) => find(batch.keys[row] as string)), removals: removals.map(find) };
+    return !places.rows.includes(severalPlaces) && !places.removals.includes(severalPlaces) && this.logPlaced(slice, batch, { rows, removals, places });
+  }
+
+  /** Readers keep rows that share a key apart as long as every change in a log has its place. The first one without ends that. */
+  private async logPlaced(slice: FileSlice, batch: WriteBatch, { rows, removals, places }: LogChanges): Promise<boolean> {
+    const isPlaced = this.usesPlaces && places !== undefined && !places.rows.includes(noPlace) && !places.removals.includes(noPlace);
+    if (!isPlaced && places && slice.logs.length > 0 && await this.hasTwins(slice)) {return false;}
+    await this.log(slice, batch, { rows, removals, places: isPlaced ? places : undefined });
+    return true;
   }
 
   /**
@@ -246,10 +298,8 @@ export class TableWriter {
     const none: GroupEdit = { rows: [], removals: new Set() };
     await mapParallel([...edits], parallelFiles, async ([slice, edit]) => {
       const logged = merges && !isSmall.has(slice) ? await this.loggable(slice, batch, edit) : undefined;
-      if (logged) {
-        if (logged.rows.length + logged.removals.size > 0) {await this.log(slice, batch, logged);}
-        return;
-      }
+      if (logged && (logged.rows.length + logged.removals.size === 0 || await this.logKeys(slice, batch, logged))) {return;}
+      this.checkNotCompacting(slice);
       await this.rewriteMerged(slice, batch, edit, isSmall.has(slice) ? queues.get(slice.partition) : undefined);
     });
     await mapParallel([...small], parallelFiles, async ([partition, slices]) => {
@@ -307,12 +357,17 @@ export class TableWriter {
   /** Rejects taking out groups that a pending clustering reads. */
   checkReplaceable(slices: readonly FileSlice[]): void {checkNotClustering(slices, this.clustering);}
 
+  /** A pending compaction makes a base file of its own out of the older one. */
+  private checkNotCompacting({ partition, fileId }: FileSlice): void {
+    if (this.compacting.has(groupKey(partition, fileId))) {
+      throw invalid(`A compaction of the file group ${fileId} is pending. Run it before this change, which rewrites the group`);
+    }
+  }
+
   /** Takes rows with a condition out of a group, or changes them. `edit` gets the rows of the merged group. */
   async editGroup(slice: FileSlice, edit: (batch: StoredBatch) => Edits, probe?: Probe): Promise<void> {
     checkNotClustering([slice], this.clustering);
-    if (this.compacting.has(groupKey(slice.partition, slice.fileId))) {
-      throw invalid(`A compaction of the file group ${slice.fileId} is pending. Run it before this change, which rewrites the group`);
-    }
+    this.checkNotCompacting(slice);
     await this.rewrite(slice, edit, { probe });
   }
 

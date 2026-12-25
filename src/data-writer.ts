@@ -5,16 +5,17 @@ import { summarizeColumn } from './column-stats.js';
 import type { WriteStat } from './commit-metadata.js';
 import type { AddedKeys, WrittenFile } from './draft.js';
 import { logFileName } from './file-names.js';
+import type { BaseFile } from './file-names.js';
 import type { FileSlice } from './file-view.js';
 import { recordKeys } from './key-generator.js';
 import type { KeyLookup } from './key-lookup.js';
-import type { KeyDelete } from './log-write.js';
+import type { KeyDelete, RowPositions } from './log-write.js';
 import { encodeDataBlocks, encodeDeleteBlock, joinBlocks } from './log-write.js';
 import { columnPath, valueAt } from './ordering.js';
 import { constantVector, ParquetFile } from './parquet-read.js';
 import type { ColumnVector } from './parquet-read.js';
 import type { ColumnSummary } from './parquet-write.js';
-import type { RowMerge } from './scan.js';
+import type { ReaderOptions, RowMerge } from './scan.js';
 import { sliceReader } from './scan.js';
 import { COMMIT_SEQNO_FIELD, COMMIT_TIME_FIELD, printAvroSchema, RECORD_KEY_FIELD } from './schema.js';
 import type { HudiField, HudiStruct } from './schema.js';
@@ -158,6 +159,17 @@ export interface StoredBatch {
   readonly rows: number;
   readonly columns: readonly ColumnVector[];
   readonly keys: ColumnVector;
+  /** Where the rows are in the base file. Undefined if the log names rows by their keys only. */
+  readonly placeOf?: ((row: number) => number) | undefined;
+}
+
+/** @internal Rows of a batch that replace others, and rows that go. */
+export interface LogChanges {
+  readonly rows: readonly number[];
+  /** Keys of rows that go in any case. */
+  readonly removals: readonly string[];
+  /** Where the rows are in the base file that this is about. Without it, readers go by the keys, as they do if one row has no place there. */
+  readonly places?: { readonly rows: readonly number[]; readonly removals: readonly number[] } | undefined;
 }
 
 /** @internal New values for some rows of a stored batch. Null takes the row away. */
@@ -181,6 +193,15 @@ export interface RewriteOptions {
   readonly probe?: Probe | undefined;
 }
 
+interface Placed {readonly place: number}
+
+/** Changes in the order of the rows that they are about, as a block needs them. */
+function inPlace<Item extends Placed>(items: Item[], base: BaseFile | undefined, isPlaced: boolean): { items: readonly Item[]; positions?: RowPositions } {
+  if (!isPlaced || !base) {return { items };}
+  items.sort((left, right) => left.place - right.place);
+  return { items, positions: { baseInstant: base.instant, positions: items.map(({ place }) => place) } };
+}
+
 /** @internal Writes changes to file groups that are there already. */
 export class GroupWriter {
   /** All columns of a file. */
@@ -194,11 +215,16 @@ export class GroupWriter {
     this.metaWidth = this.stored.length - format.schema.fields.length;
   }
 
-  /** Reads a slice with the columns that files get, and with the key of each row. `fields` can be fewer columns, but have to make up the key. */
-  async* read(slice: FileSlice, fields = this.stored): AsyncGenerator<StoredBatch, void, undefined> {
+  /**
+   * Reads a slice with the columns that files get, and with the key of each row. `fields` can be fewer columns, but have to make up the key,
+   * and have to include those of a condition.
+   */
+  async* read(slice: FileSlice, fields = this.stored, { condition, keys: among }: Partial<Pick<ReaderOptions, 'condition' | 'keys'>> = {}): AsyncGenerator<StoredBatch, void, undefined> {
     const { transaction: { snapshot, signal }, merge } = this;
     const keysOf = this.keyReader(fields);
-    for await (const { rows, columns } of sliceReader(snapshot, fields, { merge, blobContent: true, signal }).read(slice)) {yield { rows, columns, keys: keysOf(columns, rows) };}
+    for await (const { rows, columns, placeOf } of sliceReader(snapshot, fields, { condition, keys: among, merge, blobContent: true, signal }).read(slice)) {
+      yield { rows, columns, keys: keysOf(columns, rows), placeOf };
+    }
   }
 
   private keyReader(fields: readonly HudiField[]): (columns: readonly ColumnVector[], rows: number) => ColumnVector {
@@ -353,21 +379,23 @@ export class GroupWriter {
    * Writes changes to a file group into a log file, which readers apply on top of the base file. Rows that the batch marks as deleted
    * become deletes that rows with a higher ordering survive. `removals` always go.
    */
-  async append(slice: FileSlice, batch: WriteBatch, rows: readonly number[], removals: Iterable<string> = []): Promise<WrittenFile> {
+  async append(slice: FileSlice, batch: WriteBatch, { rows, removals, places }: LogChanges): Promise<WrittenFile> {
     const { transaction, metaWidth, stored, format: { stored: struct, storedText } } = this;
     const { config, instant } = transaction;
     const { partition, fileId, base, logs } = slice;
     const token = transaction.nextToken();
-    const upserts = rows.filter((row) => !batch.deleted.has(row));
+    const placed = rows.map((row, index) => ({ row, place: places?.rows[index] ?? 0 }));
+    const updates = inPlace(placed.filter(({ row }) => !batch.deleted.has(row)), base, places !== undefined);
+    const upserts = updates.items.map(({ row }) => row);
     const paths = config.mergeRules().mode === 'event-time' ? config.orderingFields.flatMap((name) => columnPath(batch.fields, name) ?? []) : [];
     const ordering = (row: number): unknown => {
       const values = paths.map((path) => valueAt([(batch.columns[path.slot] as ColumnVector)[row]], { ...path, slot: 0 }));
       return values.length > 1 ? values : values[0];
     };
-    const deletes: KeyDelete[] = [
-      ...Array.from(removals, (key) => ({ key, partition })),
-      ...rows.filter((row) => batch.deleted.has(row)).map((row) => ({ key: batch.keys[row] as string, partition, ordering: ordering(row) })),
-    ];
+    const { items: deletes, positions: deletedAt } = inPlace<KeyDelete & Placed>([
+      ...removals.map((key, index) => ({ key, partition, place: places?.removals[index] ?? 0 })),
+      ...placed.filter(({ row }) => batch.deleted.has(row)).map(({ row, place }) => ({ key: batch.keys[row] as string, partition, ordering: ordering(row), place })),
+    ], base, places !== undefined);
     const blocks: Uint8Array[] = [];
     let columns = batch.columns as readonly ColumnVector[];
     if (upserts.length > 0) {
@@ -377,9 +405,9 @@ export class GroupWriter {
         const count = batch.rows;
         columns = [constantVector(instant, count), seqnos, batch.keys, constantVector(partition, count), constantVector(fileId, count), ...batch.columns];
       }
-      blocks.push(...encodeDataBlocks('avro', instant, struct, storedText, columns, upserts));
+      blocks.push(...encodeDataBlocks('avro', instant, struct, storedText, columns, upserts, updates.positions));
     }
-    if (deletes.length > 0) {blocks.push(encodeDeleteBlock(instant, deletes, paths.map(({ type }) => type)));}
+    if (deletes.length > 0) {blocks.push(encodeDeleteBlock(instant, deletes, paths.map(({ type }) => type), deletedAt));}
     const contents = joinBlocks(blocks);
     const name = logFileName(fileId, instant, 1, token);
     await transaction.writeFile(partition, name, 'CREATE', contents);
