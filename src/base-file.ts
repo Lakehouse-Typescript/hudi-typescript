@@ -1,5 +1,6 @@
 import { UnsupportedHudiFeatureError } from './errors.js';
 import type { BaseFile } from './file-names.js';
+import { fileUri } from './file-uri.js';
 import { LanceFile } from './lance-file.js';
 import { ParquetFile, storageSource } from './parquet-read.js';
 import type { ColumnVector, RowGroupInfo } from './parquet-read.js';
@@ -25,11 +26,6 @@ export interface OpenBaseOptions {
   /** Reads the bytes of blobs that are stored in the file. Without it they come back as references into the file. */
   readonly blobContent?: boolean | undefined;
   readonly signal?: AbortSignal | undefined;
-}
-
-/** @internal The full address of a file of the table. */
-export function fileUri({ location }: HudiStorage, path: string): string {
-  return `${location.startsWith('/') ? 'file:' : ''}${location.replace(/\/$/, '')}/${path}`;
 }
 
 /** @internal */

@@ -18,6 +18,7 @@ import {
 import type { ColumnStats, FileInfo, MetadataRecord, RecordLocation, StatValue, StoredBloomFilter } from './metadata-record.js';
 import { comparator } from './ordering.js';
 import { mapParallel } from './parallel.js';
+import { escapeGroupName } from './partition-path.js';
 import { storageSource } from './parquet-read.js';
 import { subStorage } from './sub-storage.js';
 import { readTableConfig } from './table-config.js';
@@ -93,6 +94,17 @@ function combineFiles(older: ReadonlyMap<string, FileInfo>, newer: ReadonlyMap<s
     }
   }
   return files;
+}
+
+const groupPrefixes: Readonly<Record<string, string>> = {
+  [MetadataPartition.files]: 'files-', [MetadataPartition.columnStats]: 'col-stats-', [MetadataPartition.partitionStats]: 'partition-stats-',
+  [MetadataPartition.bloomFilters]: 'bloom-filters-', [MetadataPartition.recordIndex]: 'record-index-',
+};
+
+/** @internal How the file groups of a metadata partition are called, up to their number. */
+export function indexGroupPrefix(partition: string, dataPartition?: string): string {
+  const prefix = groupPrefixes[partition] ?? `${partition.replaceAll('_', '-')}-`;
+  return dataPartition === undefined ? prefix : `${prefix}${escapeGroupName(dataPartition)}-`;
 }
 
 /** @internal Applies a newer row of a metadata table to an older one. */
@@ -250,8 +262,11 @@ export class MetadataTable {
   }
 
   /** Finds rows by their keys. Rows that do not exist are not in the result. */
-  async lookup(partition: string, keys: Iterable<string>, shardKey: (key: string) => string = (key) => key): Promise<Map<string, MetadataRecord>> {
-    const groups = await this.groups(partition);
+  async lookup(
+    partition: string, keys: Iterable<string>, shardKey: (key: string) => string = (key) => key, among?: readonly FileSlice[],
+  ): Promise<Map<string, MetadataRecord>> {
+    const groups = among ?? await this.groups(partition);
+    if (groups.length === 0) {return new Map();}
     const byGroup = new Map<number, string[]>();
     for (const key of keys) {
       const shard = shardOf(shardKey(key), groups.length);
@@ -347,10 +362,17 @@ export class MetadataTable {
   }
 
   /** Finds rows by record key. Keys that no row has are not in the result. */
-  async recordLocations(keys: Iterable<string>): Promise<ReadonlyMap<string, RecordLocation>> {
+  async recordLocations(keys: Iterable<string>, dataPartition?: string): Promise<ReadonlyMap<string, RecordLocation>> {
     const found = new Map<string, RecordLocation>();
-    for (const [key, { location }] of await this.lookup(MetadataPartition.recordIndex, keys)) {if (location) {found.set(key, location);}}
+    const groups = dataPartition === undefined ? undefined : await this.partitionGroups(MetadataPartition.recordIndex, dataPartition);
+    for (const [key, { location }] of await this.lookup(MetadataPartition.recordIndex, keys, undefined, groups)) {if (location) {found.set(key, location);}}
     return found;
+  }
+
+  /** The file groups that a record index has for one partition of the table. */
+  async partitionGroups(partition: string, dataPartition: string): Promise<readonly FileSlice[]> {
+    const prefix = indexGroupPrefix(partition, dataPartition);
+    return (await this.groups(partition)).filter(({ fileId }) => fileId.startsWith(prefix) && /^\d{4}-0$/u.test(fileId.slice(prefix.length)));
   }
 
   /** The keys of the rows that have one of the values in a column with a secondary index. */

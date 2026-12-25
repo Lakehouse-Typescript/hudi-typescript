@@ -1,0 +1,199 @@
+import { columnsToIndex, columnStatsDefinition, droppedStats, fromColumnStats, indexedFields, joinSummaries, toColumnStats } from './column-stats.js';
+import { statFileName } from './conflicts.js';
+import { statsVersion } from './create-table.js';
+import type { Draft, WrittenFile } from './draft.js';
+import { UnsupportedHudiFeatureError } from './errors.js';
+import type { FileSlice } from './file-view.js';
+import { groupKey } from './file-view.js';
+import type { IndexDefinitions } from './index-definitions.js';
+import type { ColumnStats, MetadataRecord } from './metadata-record.js';
+import { bloomFilterKey, columnStatsKey, instantMillis, MetadataKind, partitionName, partitionStatsKey } from './metadata-record.js';
+import { MetadataPartition } from './metadata-table.js';
+import type { MetadataTable } from './metadata-table.js';
+import { fileListRecords } from './metadata-write.js';
+import type { IndexChanges } from './metadata-write.js';
+import type { ColumnSummary } from './parquet-write.js';
+import type { HudiField, HudiStruct } from './schema.js';
+import type { Settings } from './settings.js';
+import type { Snapshot } from './snapshot.js';
+import type { TableConfig } from './table-config.js';
+import { encodeUtf8 } from './text.js';
+
+const maintained: ReadonlySet<string> = new Set([
+  MetadataPartition.files, MetadataPartition.columnStats, MetadataPartition.partitionStats, MetadataPartition.bloomFilters, MetadataPartition.recordIndex,
+]);
+
+/** @internal Rejects a table with an index that writes would leave behind. */
+export function checkIndexes(config: TableConfig): void {
+  const unknown = config.metadataPartitions.filter((name) => !maintained.has(name));
+  if (unknown.length > 0) {throw new UnsupportedHudiFeatureError(`Writes cannot keep the index ${unknown.join(', ')} up to date`);}
+}
+
+/** @internal The columns that a table keeps statistics of. */
+export function statisticsFields(config: TableConfig, schema: HudiStruct, definitions: IndexDefinitions, settings: Settings): HudiField[] {
+  if (!config.metadataPartitions.includes(MetadataPartition.columnStats)) {return [];}
+  const version = statsVersion(config);
+  const definition = definitions.get(MetadataPartition.columnStats);
+  const names = definition && definition.sourceFields.length > 0 ? definition.sourceFields : columnsToIndex(schema, config.metaFields, version, settings.get);
+  return indexedFields(schema, names, version);
+}
+
+/** @internal The definitions with the statistics columns that a table gains or loses with a new schema. */
+export function withSchema(definitions: IndexDefinitions, config: TableConfig, before: HudiStruct, schema: HudiStruct, settings: Settings): IndexDefinitions {
+  const definition = definitions.get(MetadataPartition.columnStats);
+  if (!definition) {return definitions;}
+  const version = statsVersion(config);
+  const isOld = new Set(before.fields.map(({ name }) => name));
+  const added = columnsToIndex(schema, false, version, settings.get).filter((name) => !isOld.has(name));
+  const kept = indexedFields(schema, definition.sourceFields, version).map(({ name }) => name);
+  return definitions.with(columnStatsDefinition([...kept, ...added.filter((name) => !kept.includes(name))], version));
+}
+
+/** @internal What a commit needs to know to bring the metadata table up to date. */
+export interface IndexUpdate {
+  readonly instant: string;
+  readonly draft: Draft;
+  /** The table right before the commit. */
+  readonly now: Snapshot;
+  readonly metadata: MetadataTable;
+  /** The columns that statistics are kept of. */
+  readonly fields: readonly HudiField[];
+  readonly definitions: IndexDefinitions;
+}
+
+/** @internal Whether a record index has file groups for each partition, which tells keys apart only within one. */
+export async function splitsRecordIndex(definitions: IndexDefinitions, metadata: MetadataTable): Promise<boolean> {
+  return definitions.get(MetadataPartition.recordIndex)?.options.isPartitioned === 'true' || metadata.indexesRecordsByPartition();
+}
+
+/** @internal The rows that a commit adds to the metadata table. */
+export async function indexChanges(update: IndexUpdate): Promise<IndexChanges[]> {
+  const { now: { config }, draft, metadata } = update;
+  const changes: IndexChanges[] = [{ partition: MetadataPartition.files, records: fileRecords(draft) }];
+  if (metadata.has(MetadataPartition.columnStats)) {changes.push({ partition: MetadataPartition.columnStats, records: columnRecords(update) });}
+  if (metadata.has(MetadataPartition.partitionStats)) {changes.push({ partition: MetadataPartition.partitionStats, records: await partitionRecords(update) });}
+  if (metadata.has(MetadataPartition.bloomFilters)) {changes.push({ partition: MetadataPartition.bloomFilters, records: bloomRecords(update) });}
+  if (metadata.has(MetadataPartition.recordIndex)) {changes.push(...await keyChanges(update, config));}
+  return changes;
+}
+
+/** Without a file the partitions are named all the same, as Hudi does for each commit. */
+function fileRecords({ files, replaced }: Draft): Map<string, MetadataRecord> {
+  const sizes = new Map<string, Map<string, number>>(Array.from(replaced?.keys() ?? [], (partition) => [partition, new Map()]));
+  for (const { stat } of files) {
+    let own = sizes.get(stat.partitionPath);
+    if (!own) {own = new Map(); sizes.set(stat.partitionPath, own);}
+    own.set(statFileName(stat), stat.fileSizeInBytes);
+    for (const [path, size] of stat.cdcStats ?? []) {own.set(statFileName({ path }), size);}
+  }
+  return fileListRecords(sizes);
+}
+
+const rowsOf = ({ columns, stat }: WrittenFile, { name }: HudiField): ColumnSummary | undefined =>
+  // A log file that only takes rows away has no values.
+  columns.get(name) ?? (stat.logFiles ? undefined : { min: undefined, max: undefined, values: 0, nulls: 0, bytes: 0, uncompressedBytes: 0 });
+
+function columnRecords({ draft, fields, now }: IndexUpdate): Map<string, MetadataRecord> {
+  const version = statsVersion(now.config);
+  const records = new Map<string, MetadataRecord>();
+  for (const file of draft.files) {
+    const { partitionPath } = file.stat;
+    const name = statFileName(file.stat);
+    for (const field of fields) {
+      const summary = rowsOf(file, field);
+      if (summary) {records.set(columnStatsKey(partitionPath, name, field.name), { kind: MetadataKind.columnStats, stats: toColumnStats(name, field, summary, version) });}
+    }
+  }
+  return records;
+}
+
+/** Partitions with more statistics than this get wider bounds rather than exact ones. */
+const exactLimit = 10_000;
+
+async function partitionRecords({ draft, now, metadata, fields }: IndexUpdate): Promise<Map<string, MetadataRecord>> {
+  const version = statsVersion(now.config);
+  const files = new Map<string, WrittenFile[]>(Array.from(draft.replaced?.keys() ?? [], (partition) => [partition, []]));
+  const gone = new Set([...draft.replaced ?? []].flatMap(([partition, ids]) => ids.map((id) => groupKey(partition, id))));
+  const shrunk = new Set([...draft.replaced ?? []].filter(([, ids]) => ids.length > 0).map(([partition]) => partition));
+  for (const file of draft.files) {
+    const { partitionPath, fileId, prevBaseFile } = file.stat;
+    const own = files.get(partitionPath);
+    if (own) {own.push(file);} else {files.set(partitionPath, [file]);}
+    if (prevBaseFile !== undefined) {gone.add(groupKey(partitionPath, fileId)); shrunk.add(partitionPath);}
+  }
+  const slices = shrunk.size === 0 ? [] : (await now.slices({ groups: await allGroups(now, shrunk) })).filter(({ partition, fileId }) => !gone.has(groupKey(partition, fileId)));
+  const left = new Map<string, { partition: string; name: string }[]>(Array.from(shrunk, (partition) => [partition, []]));
+  for (const slice of slices) {left.get(slice.partition)?.push(...filesOf(slice));}
+  const isExact = slices.length * fields.length <= exactLimit;
+  const stats = isExact ? await metadata.columnStats([...left.values()].flat(), fields.map(({ name }) => name)) : undefined;
+  const records = new Map<string, MetadataRecord>();
+  const put = (partition: string, field: HudiField, value: ColumnStats): void => {
+    records.set(partitionStatsKey(partition, field.name), { kind: MetadataKind.partitionStats, stats: value });
+  };
+  for (const [partition, written] of files) {
+    const older = left.get(partition);
+    const name = partitionName(partition);
+    if (older?.length === 0 && written.length === 0) {
+      for (const field of fields) {put(partition, field, droppedStats(name, field.name));}
+      continue;
+    }
+    for (const field of fields) {
+      const own = written.flatMap((file) => rowsOf(file, field) ?? []);
+      const others = older && stats ? older.map((file) => {
+        const known = stats.get(`${file.partition}/${file.name}`)?.get(field.name);
+        return known && fromColumnStats(field, known);
+      }) : undefined;
+      // Log files without rows have no statistics, and neither do files from before a column was there.
+      const isTight = others !== undefined && others.every((summary) => summary !== undefined);
+      const all = [...own, ...isTight ? others as ColumnSummary[] : []];
+      const [first, ...rest] = all;
+      if (first) {put(partition, field, toColumnStats(name, field, rest.reduce((sum, item) => joinSummaries(field, sum, item), first), version, isTight));}
+    }
+  }
+  return records;
+}
+
+const filesOf = ({ base, logs }: FileSlice): { partition: string; name: string }[] => [...base ? [base] : [], ...logs.filter(({ cdc }) => !cdc)];
+
+async function allGroups(snapshot: Snapshot, partitions: Iterable<string>): Promise<ReadonlyMap<string, ReadonlySet<string>>> {
+  const wanted = [...partitions];
+  const groups = new Map<string, Set<string>>(wanted.map((partition) => [partition, new Set()]));
+  for (const { partition, fileId } of await snapshot.fileGroups(wanted)) {groups.get(partition)?.add(fileId);}
+  return groups;
+}
+
+function bloomRecords({ draft, instant }: IndexUpdate): Map<string, MetadataRecord> {
+  const records = new Map<string, MetadataRecord>();
+  for (const { stat, bloomFilter } of draft.files) {
+    if (!bloomFilter) {continue;}
+    records.set(bloomFilterKey(stat.partitionPath, statFileName(stat)), {
+      kind: MetadataKind.bloomFilter, bloomFilter: { type: bloomFilter.type, instant, bytes: encodeUtf8(bloomFilter.text), deleted: false },
+    });
+  }
+  return records;
+}
+
+async function keyChanges({ draft: { added = [], removed = [] }, instant, metadata, definitions }: IndexUpdate, { zone }: TableConfig): Promise<IndexChanges[]> {
+  const partition = MetadataPartition.recordIndex;
+  const instantMs = instantMillis(instant, zone);
+  const changes = new Map<string, { records: Map<string, MetadataRecord>; deleted: Set<string> }>();
+  const byPartition = await splitsRecordIndex(definitions, metadata);
+  const of = (dataPartition: string): { records: Map<string, MetadataRecord>; deleted: Set<string> } => {
+    const name = byPartition ? dataPartition : '';
+    let own = changes.get(name);
+    if (!own) {own = { records: new Map(), deleted: new Set() }; changes.set(name, own);}
+    return own;
+  };
+  for (const { partition: from, keys } of removed) {
+    const { deleted } = of(from);
+    for (const key of keys) {deleted.add(key);}
+  }
+  for (const { partition: to, fileId, keys } of added) {
+    const { records, deleted } = of(to);
+    for (const key of keys) {
+      records.set(key, { kind: MetadataKind.recordIndex, location: { partition: to, fileId, instantMs } });
+      deleted.delete(key);
+    }
+  }
+  return Array.from(changes, ([dataPartition, change]) => ({ partition, ...change, ...(byPartition && { dataPartition }) }));
+}

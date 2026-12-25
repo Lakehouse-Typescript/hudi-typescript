@@ -49,6 +49,9 @@ export class Merger {
     }
   }
 
+  /** Whether rows can say about themselves that they are deletes. */
+  get marksDeletes(): boolean {return this.deletedSlot >= 0 || this.operationSlot >= 0 || this.customSlot >= 0;}
+
   /** Columns that merging needs besides the ones a reader asked for. */
   static requiredColumns(rules: MergeRules): string[] {
     return [

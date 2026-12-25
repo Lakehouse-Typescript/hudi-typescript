@@ -1,17 +1,21 @@
 import { invalid } from './errors.js';
+import type { HudiLockProvider } from './locks.js';
 import { toInstantTime } from './instant.js';
 import type { TimeInput } from './read-options.js';
 import type { RowMerge } from './scan.js';
 import type { HudiRow, Row } from './schema-builder.js';
 import { describeType, fieldOf, sameType } from './schema.js';
 import type { HudiStruct } from './schema.js';
+import { Settings, takeSettings } from './settings.js';
+import type { HudiSettings } from './settings.js';
 import type { HudiStorage } from './storage.js';
 import { Snapshot } from './snapshot.js';
 import { checkReadable, noTable, readTableConfig } from './table-config.js';
 import type { TableState } from './table-read.js';
 import { loadTimeline } from './timeline.js';
 
-export interface OpenOptions<Schema extends HudiStruct = HudiStruct> {
+/** How to open a table. Settings of Hudi go in by their own names and hold for all writes through the object. */
+export interface OpenOptions<Schema extends HudiStruct = HudiStruct> extends HudiSettings {
   /** Types the rows, and is checked against the table: every column has to be there with its type. */
   readonly schema?: Schema;
   /** Opens the table as it was at this time. */
@@ -20,6 +24,8 @@ export interface OpenOptions<Schema extends HudiStruct = HudiStruct> {
   readonly merge?: RowMerge<HudiRow<Schema> & Row>;
   /** False to list folders even if the table has a metadata table. */
   readonly metadataTable?: boolean;
+  /** Keeps writers apart in a way of your own. By default a lock file in the table does. */
+  readonly lock?: HudiLockProvider;
   readonly signal?: AbortSignal;
 }
 
@@ -37,7 +43,7 @@ export function checkRowSchema(table: HudiStruct, expected: HudiStruct): void {
 
 /** @internal */
 export async function openState(
-  storage: HudiStorage, { schema, asOf, merge, metadataTable, signal }: OpenOptions = {},
+  storage: HudiStorage, { schema, asOf, merge, metadataTable, lock, signal, ...settings }: OpenOptions = {},
 ): Promise<TableState> {
   const config = await readTableConfig(storage, signal);
   if (!config) {throw noTable(storage.location);}
@@ -46,5 +52,8 @@ export async function openState(
   const latest = await Snapshot.at(timeline, { metadata: metadataTable, signal });
   const snapshot = asOf === undefined ? latest : await latest.before(toInstantTime(asOf, config.zone), signal);
   if (schema) {checkRowSchema(snapshot.schema, schema);}
-  return { snapshot, merge: merge as RowMerge | undefined };
+  const given = takeSettings(settings);
+  // Finds settings that contradict the table before anything is written.
+  void new Settings(config, given);
+  return { snapshot, merge: merge as RowMerge | undefined, given, lock };
 }

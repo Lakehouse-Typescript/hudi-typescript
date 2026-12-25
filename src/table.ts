@@ -1,12 +1,19 @@
+import { writeNewTable } from './create-table.js';
+import type { CreateTableOptions } from './create-table.js';
 import { FileStorage } from './fs-storage.js';
 import { openState } from './open.js';
 import type { OpenOptions } from './open.js';
+import { append, deletePartitions, deleteRows, overwrite, update, upsert } from './operations.js';
+import type { AppendOptions, DeleteOptions, OverwriteOptions, UpdateOptions, UpsertOptions, WriteOptions } from './operations.js';
 import type { TimeInput } from './read-options.js';
 import type { HudiRow, HudiWriteRow, Row } from './schema-builder.js';
 import type { HudiStruct } from './schema.js';
+import { takeSettings } from './settings.js';
 import type { HudiStorage } from './storage.js';
 import { HudiTableReader } from './table-read.js';
 import type { TableState } from './table-read.js';
+import type { RowSource } from './write-batch.js';
+import type { WriteContext } from './write-context.js';
 
 /** Where a table is: a folder, a `file:` URL, or a storage such as `new S3Storage(…)`. */
 export type TableLocation = string | URL | HudiStorage;
@@ -23,8 +30,45 @@ export class HudiTable<RowType extends object = Row, WriteRow extends object = R
 
   private with(state: TableState): HudiTable<RowType, WriteRow> {return new HudiTable(state);}
 
+  /** Runs a write and returns the table as it is then. */
+  private async write(options: WriteOptions | undefined, run: (context: WriteContext) => Promise<string | undefined>): Promise<HudiTable<RowType, WriteRow>> {
+    const { snapshot: { storage }, merge, given, lock } = this._state;
+    await run({ storage, merge, given, lock });
+    return this.latest({ signal: options?.signal });
+  }
+
+  /** Adds rows in new files, without a look at the rows that are there. Takes streams of any length. */
+  append(rows: RowSource<WriteRow>, options?: AppendOptions): Promise<HudiTable<RowType, WriteRow>> {
+    return this.write(options, (context) => append(context, rows, options));
+  }
+
+  /** Adds rows, and replaces those with the same key. Of several rows with one key, the table's ordering decides which one stays. */
+  upsert(rows: RowSource<WriteRow>, options?: UpsertOptions<WriteRow>): Promise<HudiTable<RowType, WriteRow>> {
+    return this.write(options, (context) => upsert(context, rows, options));
+  }
+
+  /** Changes some columns of the rows that match. */
+  update(options: UpdateOptions<RowType, WriteRow>): Promise<HudiTable<RowType, WriteRow>> {
+    return this.write(options, (context) => update(context, options as unknown as UpdateOptions));
+  }
+
+  /** Deletes the rows that match, or those with the given keys. */
+  delete(options: DeleteOptions<RowType>): Promise<HudiTable<RowType, WriteRow>> {
+    return this.write(options, (context) => deleteRows(context, options as DeleteOptions));
+  }
+
+  /** Replaces the rows of the table, or of the partitions that the new rows belong to. */
+  overwrite(rows: RowSource<WriteRow>, options?: OverwriteOptions): Promise<HudiTable<RowType, WriteRow>> {
+    return this.write(options, (context) => overwrite(context, rows, options));
+  }
+
+  /** Deletes all rows of some partitions, which are given as folder names such as `2025/01`, or as objects with the partition columns. */
+  deletePartitions(partitions: Iterable<string | Partial<WriteRow>>, options?: WriteOptions): Promise<HudiTable<RowType, WriteRow>> {
+    return this.write(options, (context) => deletePartitions(context, partitions, options));
+  }
+
   /** The table as it is now, with the commits that others made since this object was opened. */
-  async latest({ signal }: { readonly signal?: AbortSignal } = {}): Promise<HudiTable<RowType, WriteRow>> {
+  async latest({ signal }: { readonly signal?: AbortSignal | undefined } = {}): Promise<HudiTable<RowType, WriteRow>> {
     return this.with(await this._latestState(signal));
   }
 
@@ -39,4 +83,15 @@ export async function openTable<Schema extends HudiStruct = HudiStruct>(
   location: TableLocation, options?: OpenOptions<Schema>,
 ): Promise<HudiTable<HudiRow<Schema>, HudiWriteRow<Schema>>> {
   return new HudiTable(await openState(storageFor(location), options as OpenOptions));
+}
+
+/** Creates an empty table. */
+export async function createTable<const Schema extends HudiStruct>(
+  location: TableLocation, schema: Schema, options: CreateTableOptions<Schema> = {},
+): Promise<HudiTable<HudiRow<Schema>, HudiWriteRow<Schema>>> {
+  const storage = storageFor(location);
+  await writeNewTable(storage, schema, options as CreateTableOptions);
+  const { merge, lock, signal } = options as CreateTableOptions;
+  const given = Object.fromEntries(takeSettings(options));
+  return new HudiTable(await openState(storage, { ...given, ...(merge && { merge }), ...(lock && { lock }), ...(signal && { signal }) }));
 }

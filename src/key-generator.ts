@@ -179,16 +179,27 @@ function compileKey(columns: readonly HudiField[], names: readonly string[], nam
   };
 }
 
-/** @internal Compiles the key generator of a table for rows with these columns. */
-export function keyGenerator(config: TableConfig, columns: readonly HudiField[], setting: Setting = (key) => config.get(key)): KeyGenerator {
+const LOGICAL_TIMES = 'hoodie.datasource.write.keygenerator.consistent.logical.timestamp.enabled';
+
+/** @internal Makes record keys. Undefined for tables without them. `columns` need only be those of the key. */
+export function recordKeys(config: TableConfig, columns: readonly HudiField[], setting: Setting = (key) => config.get(key)): KeyGenerator['key'] {
   const { recordKeyFields, partitionSpec } = config;
   const kind = config.keyGenerator ?? inferKeyGenerator(recordKeyFields.length, partitionSpec);
   if (kind === 'user-provided') {
     throw new UnsupportedHudiFeatureError(`The table uses the key generator ${config.get('hoodie.table.keygenerator.class') ?? 'of another application'}`);
   }
   const flag = (key: string): boolean => setting(key)?.toLowerCase() === 'true';
-  const readable = flag('hoodie.datasource.write.keygenerator.consistent.logical.timestamp.enabled');
   const named = recordKeyFields.length > 1 || kind === 'complex' && !flag('hoodie.write.complex.keygen.new.encoding');
+  return compileKey(columns, recordKeyFields, named, flag(LOGICAL_TIMES));
+}
+
+/** @internal Compiles the key generator of a table for rows with these columns. */
+export function keyGenerator(config: TableConfig, columns: readonly HudiField[], setting: Setting = (key) => config.get(key)): KeyGenerator {
+  const { recordKeyFields, partitionSpec } = config;
+  const key = recordKeys(config, columns, setting);
+  const kind = config.keyGenerator ?? inferKeyGenerator(recordKeyFields.length, partitionSpec);
+  const flag = (name: string): boolean => setting(name)?.toLowerCase() === 'true';
+  const readable = flag(LOGICAL_TIMES);
   const slashes = partitionSpec.length === 1 && flag('hoodie.datasource.write.slash.separated.date.partitioning');
   const { hiveStyle, urlEncoded } = config;
   const parts = partitionSpec.map(({ name, type }) => {
@@ -207,7 +218,6 @@ export function keyGenerator(config: TableConfig, columns: readonly HudiField[],
       cache: new Map<unknown, string>(),
     };
   });
-  const key = compileKey(columns, recordKeyFields, named, readable);
   const [only] = parts;
   if (!only) {return { key, partition: () => '' };}
   // Batches repeat few partition values many times.

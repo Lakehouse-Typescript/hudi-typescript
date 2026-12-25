@@ -14,11 +14,12 @@ import { Snapshot } from './snapshot.js';
 import type { HudiTableType, TableConfig } from './table-config.js';
 import { same } from './values.js';
 import type { Convert } from './values.js';
+import type { WriterOptions } from './write-context.js';
 
 const defaultBatch = 1 << 16;
 
 /** @internal What a table object is made of. */
-export interface TableState {
+export interface TableState extends WriterOptions {
   readonly snapshot: Snapshot;
   readonly merge: RowMerge | undefined;
 }
@@ -130,14 +131,13 @@ export class HudiTableReader<RowType extends object = Row> {
 
   /** @internal */
   protected async _latestState(signal?: AbortSignal): Promise<TableState> {
-    const { snapshot, merge } = this._state;
-    return { snapshot: await Snapshot.load(snapshot.storage, { metadata: snapshot.usesMetadata, signal }), merge };
+    const { snapshot } = this._state;
+    return { ...this._state, snapshot: await Snapshot.load(snapshot.storage, { metadata: snapshot.usesMetadata, signal }) };
   }
 
   /** @internal The state of the same table at an earlier time. */
   protected async _stateAt(time: TimeInput, signal?: AbortSignal): Promise<TableState> {
-    const { snapshot, merge } = this._state;
-    return { snapshot: await snapshot.before(toInstantTime(time, this._config.zone), signal), merge };
+    return { ...this._state, snapshot: await this._state.snapshot.before(toInstantTime(time, this._config.zone), signal) };
   }
 }
 

@@ -1,0 +1,339 @@
+import { BLOOM_FILTER_FOOTER_KEY, BLOOM_FILTER_TYPE_FOOTER_KEY, parseBloomFilter } from './bloom-filter.js';
+import { openBaseFile } from './base-file.js';
+import { BucketIndex } from './bucket-index.js';
+import { compareUtf8 } from './bytes.js';
+import { statsRange } from './column-range.js';
+import { commitMetadata } from './commit-metadata.js';
+import { HudiCommitConflictError, invalid, UnsupportedHudiFeatureError } from './errors.js';
+import type { BaseFile, LogFile } from './file-names.js';
+import type { FileSlice } from './file-view.js';
+import type { IndexDefinitions } from './index-definitions.js';
+import { splitsRecordIndex } from './index-update.js';
+import { decodeDeletes } from './log-format.js';
+import { scanLogs } from './log-scan.js';
+import { recordKeys } from './key-generator.js';
+import { MetadataPartition } from './metadata-table.js';
+import { mapParallel } from './parallel.js';
+import type { ColumnVector } from './parquet-read.js';
+import { fieldOf, RECORD_KEY_FIELD } from './schema.js';
+import type { HudiField } from './schema.js';
+import type { RowMerge } from './scan.js';
+import { sliceReader } from './scan.js';
+import type { Settings } from './settings.js';
+import type { FileIds, Snapshot } from './snapshot.js';
+import type { TableConfig } from './table-config.js';
+
+/** @internal How a writer finds the rows that are there already. */
+export interface IndexChoice {
+  readonly kind: 'files' | 'records' | 'buckets';
+  /** A key is unique in the whole table, or only within a partition. */
+  readonly scope: 'table' | 'partition';
+  /** A row whose partition changed goes to the new one. Otherwise it stays where it was. */
+  readonly moves: boolean;
+}
+
+/** @internal */
+export async function chooseIndex(settings: Settings, { metadata }: Snapshot, definitions: IndexDefinitions): Promise<IndexChoice> {
+  const { config } = settings;
+  const hasRecords = metadata?.has(MetadataPartition.recordIndex) === true;
+  const isSplit = hasRecords && await splitsRecordIndex(definitions, metadata);
+  const type = (settings.get('hoodie.index.type') ?? (hasRecords ? isSplit ? 'RECORD_LEVEL_INDEX' : 'RECORD_INDEX' : 'SIMPLE')).toUpperCase();
+  const choice = (kind: IndexChoice['kind'], scope: IndexChoice['scope'], key?: string): IndexChoice => ({
+    kind, scope, moves: key === undefined || settings.flag(key, true),
+  });
+  switch (type) {
+    case 'SIMPLE': case 'BLOOM': case 'INMEMORY': return choice('files', 'partition');
+    case 'GLOBAL_SIMPLE': return choice('files', 'table', 'hoodie.simple.index.update.partition.path');
+    case 'GLOBAL_BLOOM': return choice('files', 'table', 'hoodie.bloom.index.update.partition.path');
+    case 'BUCKET':
+      if (!config.metaFields && config.recordKeyFields.length === 0) {throw invalid('A bucket index needs a record key');}
+      return choice('buckets', 'partition');
+    case 'RECORD_INDEX': case 'GLOBAL_RECORD_LEVEL_INDEX':
+      return choice(hasRecords && !isSplit ? 'records' : 'files', 'table', 'hoodie.record.index.update.partition.path');
+    case 'RECORD_LEVEL_INDEX': return choice(hasRecords ? 'records' : 'files', 'partition');
+    default: throw new UnsupportedHudiFeatureError(`hoodie.index.type=${type} is an index that Hudi keeps outside of the table`);
+  }
+}
+
+/** @internal Rows that are looked for. */
+export interface Wanted {
+  readonly keys: readonly string[];
+  /** The partition of each row. Undefined when a row can be in any. */
+  readonly partitions: readonly string[] | undefined;
+  readonly rows: readonly number[];
+}
+
+/** @internal Where rows are: for each file slice, those of its rows that were looked for. A row can be in more than one. */
+export type Located = ReadonlyMap<FileSlice, readonly number[]>;
+
+type KeyMap = Map<string, number | number[]>;
+
+/** Gives the key column of rows that were read with {@link keyFields}. */
+function keyColumn(config: TableConfig, fields: readonly HudiField[]): (columns: readonly ColumnVector[], rows: number) => ColumnVector {
+  if (config.metaFields) {return ([keys]) => keys as ColumnVector;}
+  const key = recordKeys(config, fields);
+  if (!key) {throw invalid('The table has no record key');}
+  return (columns, rows) => Array.from({ length: rows }, (_, row) => key(columns, row));
+}
+
+function keyFields({ config, stored }: Snapshot): HudiField[] {
+  const names = config.metaFields ? [RECORD_KEY_FIELD] : config.recordKeyFields.map((name) => name.split('.')[0] as string);
+  return [...new Set(names)].flatMap((name) => fieldOf(stored, name) ?? []);
+}
+
+/** @internal Reads the keys of a slice's rows, a part at a time. */
+export async function* sliceKeys(snapshot: Snapshot, slice: FileSlice, merge: RowMerge | undefined, signal?: AbortSignal): AsyncGenerator<ColumnVector, void, undefined> {
+  const fields = keyFields(snapshot);
+  const keys = keyColumn(snapshot.config, fields);
+  for await (const { rows, columns } of sliceReader(snapshot, fields, { merge, signal }).read(slice)) {yield keys(columns, rows);}
+}
+
+/** @internal Whether a commit that wrote to the slice's log says that it inserted or deleted rows there, or whether that is unknown. */
+export async function logsHave({ timeline }: Snapshot, { partition, fileId, logs }: FileSlice, count: 'numInserts' | 'numDeletes', signal?: AbortSignal): Promise<boolean> {
+  for (const instant of new Set(logs.filter(({ cdc }) => !cdc).map((log) => log.instant))) {
+    const commit = timeline.commits.find(({ time }) => time === instant);
+    const own = commit && (await commitMetadata(timeline, commit, signal)).stats.get(partition)?.filter((stat) => stat.fileId === fileId);
+    if (!own || own.length === 0 || own.some((stat) => stat[count] > 0)) {return true;}
+  }
+  return false;
+}
+
+/** @internal The keys of all delete blocks in a slice's log. */
+export async function keysDeletedInLogs({ storage, timeline, until }: Snapshot, { logs }: FileSlice, signal?: AbortSignal): Promise<Set<string>> {
+  const keys = new Set<string>();
+  for (const { block } of await scanLogs(storage, logs, { timeline, until, signal })) {
+    if (block.kind === 'delete') {for (const { key } of decodeDeletes(await block.content())) {keys.add(key);}}
+  }
+  return keys;
+}
+
+/** @internal Finds rows by their keys. */
+export class RowFinder {
+  constructor(
+    private readonly snapshot: Snapshot, private readonly settings: Settings, private readonly definitions: IndexDefinitions,
+    private readonly merge: RowMerge | undefined, private readonly signal: AbortSignal | undefined,
+  ) {}
+
+  /** Writers with a bucket index do not know which rows are new. */
+  private get isBucketed(): boolean {return this.settings.get('hoodie.index.type')?.toUpperCase() === 'BUCKET';}
+
+  /**
+   * `among` limits the search to some file groups. A key whose row was deleted in a log file is found where it was, unless `onlyLive`
+   * is set.
+   */
+  async find(wanted: Wanted, kind: IndexChoice['kind'], { among, onlyLive = false }: { readonly among?: FileIds; readonly onlyLive?: boolean } = {}): Promise<Located> {
+    if (wanted.rows.length === 0) {return new Map();}
+    if (kind === 'buckets') {return this.findBuckets(wanted, among);}
+    if (kind === 'records') {return this.findRecords(wanted, among);}
+    return this.findInFiles(wanted, among, onlyLive);
+  }
+
+  /** Without partitions, a row is taken to be in the bucket of each partition. */
+  private async findBuckets({ keys, rows, partitions }: Wanted, among?: FileIds): Promise<Located> {
+    const index = new BucketIndex(this.settings);
+    const byBucket = new Map<string, FileSlice>();
+    const folders = new Set<string>();
+    for (const slice of await this.slicesOf(rows, partitions, among)) {
+      const bucket = BucketIndex.bucketOfGroup(slice.fileId);
+      if (bucket === undefined || bucket >= index.buckets) {
+        throw invalid(`The file group ${slice.fileId} is not one of ${index.buckets} buckets. Set hoodie.bucket.index.num.buckets to what the table was written with`);
+      }
+      byBucket.set(`${slice.partition}\n${bucket}`, slice);
+      folders.add(slice.partition);
+    }
+    const located = new Map<FileSlice, number[]>();
+    for (const row of rows) {
+      const bucket = index.bucketOf(keys[row] as string);
+      for (const partition of partitions ? [partitions[row] as string] : folders) {
+        const slice = byBucket.get(`${partition}\n${bucket}`);
+        if (slice) {put(located, slice, row);}
+      }
+    }
+    return located;
+  }
+
+  private async slicesOf(rows: readonly number[], partitions: readonly string[] | undefined, among?: FileIds): Promise<FileSlice[]> {
+    const { snapshot, signal } = this;
+    let folders: Iterable<string> | undefined;
+    if (partitions) {
+      const wanted = new Set<string>();
+      for (const row of rows) {wanted.add(partitions[row] as string);}
+      folders = wanted;
+    }
+    if (!folders) {return snapshot.slices({ ...(among && { groups: among }), signal });}
+    const known = new Set(await snapshot.partitions(signal));
+    const groups = new Map<string, ReadonlySet<string>>();
+    const present = [...folders].filter((partition) => known.has(partition));
+    for (const { partition, fileId } of await snapshot.fileGroups(present, signal)) {
+      if (among && !among.get(partition)?.has(fileId)) {continue;}
+      const own = groups.get(partition) as Set<string> | undefined;
+      if (own) {own.add(fileId);} else {groups.set(partition, new Set([fileId]));}
+    }
+    return snapshot.slices({ groups, signal });
+  }
+
+  private async findRecords({ keys, partitions, rows }: Wanted, among?: FileIds): Promise<Located> {
+    const { snapshot, definitions, signal } = this;
+    const { metadata } = snapshot;
+    if (!metadata) {throw invalid('The table has no metadata table');}
+    const places: { row: number; partition: string; fileId: string }[] = [];
+    const take = (own: readonly number[], found: Awaited<ReturnType<typeof metadata.recordLocations>>): void => {
+      for (const row of own) {
+        const place = found.get(keys[row] as string);
+        if (place) {places.push({ row, partition: place.partition, fileId: place.fileId });}
+      }
+    };
+    if (await splitsRecordIndex(definitions, metadata)) {
+      const byPartition = new Map<string, number[]>();
+      if (partitions) {for (const row of rows) {put(byPartition, partitions[row] as string, row);}} else {
+        for (const partition of await snapshot.partitions(signal)) {byPartition.set(partition, [...rows]);}
+      }
+      for (const [partition, own] of byPartition) {take(own, await metadata.recordLocations(own.map((row) => keys[row] as string), partition));}
+    } else {take(rows, await metadata.recordLocations(rows.map((row) => keys[row] as string)));}
+    const groups = new Map<string, Set<string>>();
+    for (const { partition, fileId } of places) {
+      if (among && !among.get(partition)?.has(fileId)) {continue;}
+      const own = groups.get(partition);
+      if (own) {own.add(fileId);} else {groups.set(partition, new Set([fileId]));}
+    }
+    const slices = new Map((await snapshot.slices({ groups, signal })).map((slice) => [`${slice.partition}\n${slice.fileId}`, slice]));
+    const located = new Map<FileSlice, number[]>();
+    for (const { row, partition, fileId } of places) {
+      // An entry can outlive its file group.
+      const slice = slices.get(`${partition}\n${fileId}`);
+      if (slice) {put(located, slice, row);}
+    }
+    return located;
+  }
+
+  private async findInFiles({ keys, partitions, rows }: Wanted, among: FileIds | undefined, onlyLive: boolean): Promise<Located> {
+    const maps = new Map<string, KeyMap>();
+    for (const row of rows) {
+      const scope = partitions ? partitions[row] as string : '';
+      let map = maps.get(scope);
+      if (!map) {map = new Map(); maps.set(scope, map);}
+      const key = keys[row] as string;
+      const known = map.get(key);
+      if (known === undefined) {map.set(key, row);} else if (typeof known === 'number') {map.set(key, [known, row]);} else {known.push(row);}
+    }
+    const all = await this.slicesOf(rows, partitions, among);
+    if (all.length > 0 && !this.settings.get('hoodie.index.type') && all.every(({ fileId }) => /^0000\d{4}-/u.test(fileId))) {
+      throw invalid('The names of the file groups are those of a bucket index. Set hoodie.index.type=BUCKET and hoodie.bucket.index.num.buckets to what the table was written with');
+    }
+    const slices = await this.withinRange(all, maps, partitions !== undefined);
+    const found = await mapParallel(slices, 8, async (slice) => this.search(slice, maps.get(partitions ? slice.partition : '') as KeyMap));
+    return this.settle(new Map(slices.flatMap((slice, index) => (found[index] as number[]).length > 0 ? [[slice, found[index] as number[]] as const] : [])), keys, onlyLive);
+  }
+
+  /** Leaves out slices whose keys are all before or after the wanted ones. */
+  private async withinRange(slices: FileSlice[], maps: ReadonlyMap<string, KeyMap>, byPartition: boolean): Promise<FileSlice[]> {
+    const { metadata, config, stored } = this.snapshot;
+    const candidates = slices.filter(({ partition }) => maps.has(byPartition ? partition : ''));
+    const column = config.metaFields ? RECORD_KEY_FIELD : undefined;
+    if (!column || !metadata?.has(MetadataPartition.columnStats) || candidates.length === 0) {return candidates;}
+    const type = fieldOf(stored, column)?.type ?? 'string';
+    const sorted = new Map(Array.from(maps, ([scope, map]) => [scope, [...map.keys()].sort(compareUtf8)]));
+    const filesOf = ({ base, logs }: FileSlice): (BaseFile | LogFile)[] => [...base ? [base] : [], ...logs.filter(({ cdc }) => !cdc)];
+    const stats = await metadata.columnStats(candidates.flatMap(filesOf), [column]);
+    return candidates.filter((slice) => {
+      const wanted = sorted.get(byPartition ? slice.partition : '') as string[];
+      return filesOf(slice).some((file) => {
+        const own = stats.get(`${file.partition}/${file.name}`)?.get(column);
+        const range = own && statsRange(own, type);
+        if (typeof range?.min !== 'string' || typeof range.max !== 'string') {return true;}
+        const first = wanted[lowerBound(wanted, range.min)];
+        return first !== undefined && compareUtf8(first, range.max) <= 0;
+      });
+    });
+  }
+
+  private async search(slice: FileSlice, wanted: KeyMap): Promise<number[]> {
+    const { snapshot, merge, signal } = this;
+    const found = new Set<number>();
+    const take = (keys: ColumnVector): void => {
+      for (let row = 0; row < keys.length; row++) {
+        const match = wanted.get(keys[row] as string);
+        if (match === undefined) {continue;}
+        if (typeof match === 'number') {found.add(match);} else {for (const one of match) {found.add(one);}}
+      }
+    };
+    // A deleted row in the base file counts: its key comes back with a change to the same file group.
+    if (slice.base && await this.mightContain(slice.base, wanted)) {
+      for await (const keys of sliceKeys(snapshot, { ...slice, logs: [] }, merge, signal)) {take(keys);}
+    }
+    if (!slice.base || slice.logs.length > 0 && (this.isBucketed || await logsHave(snapshot, slice, 'numInserts', signal))) {for await (const keys of sliceKeys(snapshot, slice, merge, signal)) {take(keys);}}
+    return [...found];
+  }
+
+  /** Asks the Bloom filter in the file's footer, where that is less work than reading the keys. */
+  private async mightContain(base: BaseFile, wanted: KeyMap): Promise<boolean> {
+    if (wanted.size > 1000) {return true;}
+    const file = await openBaseFile(this.snapshot.storage, base, { signal: this.signal });
+    const text = file.property(BLOOM_FILTER_FOOTER_KEY);
+    if (text === undefined || file.rows < wanted.size * 100) {return true;}
+    const filter = parseBloomFilter(text, file.property(BLOOM_FILTER_TYPE_FOOTER_KEY));
+    for (const key of wanted.keys()) {if (filter.mightContain(key)) {return true;}}
+    return false;
+  }
+
+  /** A row that was deleted in one file group and written to another later is only in the later one. */
+  private async settle(located: ReadonlyMap<FileSlice, number[]>, keys: readonly string[], onlyLive: boolean): Promise<Located> {
+    const seen = new Set<number>();
+    const repeated = new Set<number>();
+    for (const rows of located.values()) {for (const row of rows) {if (onlyLive || seen.has(row)) {repeated.add(row);} else {seen.add(row);}}}
+    if (repeated.size === 0) {return located;}
+    const { snapshot, merge, signal } = this;
+    const present = new Map<FileSlice, Set<number>>();
+    const isPresent = new Set<number>();
+    for (const [slice, rows] of located) {
+      const doubtful = rows.filter((row) => repeated.has(row));
+      if (doubtful.length === 0) {continue;}
+      let found = new Set(doubtful);
+      if (slice.logs.length > 0) {
+        const wanted = new Map<string, number[]>();
+        for (const row of doubtful) {put(wanted, keys[row] as string, row);}
+        found = new Set();
+        for await (const own of sliceKeys(snapshot, slice, merge, signal)) {
+          for (let index = 0; index < own.length; index++) {for (const row of wanted.get(own[index] as string) ?? []) {found.add(row);}}
+        }
+      }
+      present.set(slice, found);
+      for (const row of found) {isPresent.add(row);}
+    }
+    const result = new Map<FileSlice, number[]>();
+    const placed = new Set<number>();
+    for (const [slice, rows] of located) {
+      const own = rows.filter((row) => {
+        if (!repeated.has(row)) {return true;}
+        // Without a row anywhere, one place is as good as another.
+        const isHere = isPresent.has(row) ? present.get(slice)?.has(row) === true : !onlyLive && !placed.has(row);
+        if (isHere) {placed.add(row);}
+        return isHere;
+      });
+      if (own.length > 0) {result.set(slice, own);}
+    }
+    return result;
+  }
+}
+
+function put<Key>(map: Map<Key, number[]>, key: Key, row: number): void {
+  const own = map.get(key);
+  if (own) {own.push(row);} else {map.set(key, [row]);}
+}
+
+function lowerBound(sorted: readonly string[], value: string): number {
+  let [low, high] = [0, sorted.length];
+  while (low < high) {
+    const middle = (low + high) >> 1;
+    if (compareUtf8(sorted[middle] as string, value) < 0) {low = middle + 1;} else {high = middle;}
+  }
+  return low;
+}
+
+/** @internal Rejects changes to file groups that a pending clustering is about to replace. */
+export function checkNotClustering(located: Iterable<FileSlice>, clustering: ReadonlyMap<string, string>): void {
+  for (const { partition, fileId } of located) {
+    const time = clustering.get(`${partition}\n${fileId}`);
+    if (time !== undefined) {throw new HudiCommitConflictError(`Clustering ${time} is pending and includes the file group ${fileId} of the partition "${partition}"`);}
+  }
+}

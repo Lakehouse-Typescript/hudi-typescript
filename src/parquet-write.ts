@@ -216,6 +216,9 @@ export class ParquetFileWriter {
   /** Bytes of the row groups so far. */
   get size(): number {return this.output.position;}
 
+  /** Rows in the row groups so far. */
+  get flushedRows(): number {return this.written;}
+
   /** Adds rows, given by column. */
   append(columns: readonly ColumnVector[], rows: number): void {
     const { groupRows } = this.options;

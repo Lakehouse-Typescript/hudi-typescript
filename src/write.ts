@@ -1,0 +1,335 @@
+import { BaseFileFormat } from './base-file-write.js';
+import { BucketIndex } from './bucket-index.js';
+import { pendingClusterings } from './conflicts.js';
+import { GroupWriter, NewFiles, RowQueue } from './data-writer.js';
+import type { ChangedGroup, Edits, StoredBatch } from './data-writer.js';
+import type { AddedKeys, Draft, RemovedKeys, WrittenFile } from './draft.js';
+import { invalid } from './errors.js';
+import { groupKey, pendingCompactions } from './file-view.js';
+import type { FileSlice } from './file-view.js';
+import { statisticsFields } from './index-update.js';
+import { keyGenerator } from './key-generator.js';
+import type { KeyGenerator } from './key-generator.js';
+import { Merger } from './merge.js';
+import type { Change } from './merge.js';
+import { MetadataPartition } from './metadata-table.js';
+import { mapParallel } from './parallel.js';
+import type { ProgressCallback } from './progress.js';
+import { customMerge } from './scan.js';
+import type { RowMerge } from './scan.js';
+import { RECORD_KEY_FIELD } from './schema.js';
+import type { HudiField } from './schema.js';
+import { checkNotClustering, chooseIndex, keysDeletedInLogs, logsHave, RowFinder, sliceKeys } from './tagging.js';
+import type { IndexChoice } from './tagging.js';
+import type { Transaction } from './transaction.js';
+import type { WriteBatch } from './write-batch.js';
+
+/** @internal What happens to one file group. */
+export interface GroupEdit {
+  /** Rows of the batch, as updates or deletes that follow the merge rules of the table. */
+  readonly rows: number[];
+  /** Keys of rows that go in any case. */
+  readonly removals: Set<string>;
+}
+
+const parallelFiles = 4;
+
+/** @internal Turns rows and changes into data files. */
+export class TableWriter {
+  readonly format: BaseFileFormat;
+  readonly generator: KeyGenerator;
+  readonly groups: GroupWriter;
+  readonly fresh: NewFiles;
+  readonly finder: RowFinder;
+  /** Merges rows of a batch. */
+  readonly merger: Merger;
+  private readonly files: WrittenFile[] = [];
+  private readonly added: AddedKeys[] = [];
+  private readonly removed: RemovedKeys[] = [];
+  private readonly buckets: BucketIndex | undefined;
+  /** Merges rows of a file, which have the meta columns in front. */
+  private readonly storedMerger: Merger;
+  private readonly hasRecordIndex: boolean;
+  /** Groups that got a file already. A commit has one for each at most. */
+  private readonly touched = new Set<string>();
+  private rowsWritten = 0;
+
+  private constructor(
+    readonly transaction: Transaction, readonly index: IndexChoice, private readonly merge: RowMerge | undefined,
+    private readonly clustering: ReadonlyMap<string, string>, private readonly compacting: ReadonlySet<string>, private readonly onProgress: ProgressCallback | undefined,
+  ) {
+    const { settings, config, snapshot, definitions, signal } = transaction;
+    const { schema } = snapshot;
+    this.format = new BaseFileFormat(settings, schema);
+    this.generator = keyGenerator(config, schema.fields, settings.get);
+    this.hasRecordIndex = snapshot.metadata?.has(MetadataPartition.recordIndex) === true;
+    this.groups = new GroupWriter(transaction, this.format, merge, statisticsFields(config, schema, definitions, settings));
+    this.buckets = index.kind === 'buckets' ? new BucketIndex(settings) : undefined;
+    const { buckets } = this;
+    this.fresh = new NewFiles(transaction, this.format, this.hasRecordIndex, buckets && ((key) => BucketIndex.prefix(buckets.bucketOf(key))));
+    this.finder = new RowFinder(snapshot, settings, definitions, merge, signal);
+    const rules = config.mergeRules();
+    const custom = merge && customMerge(merge);
+    this.merger = new Merger(rules, schema.fields, custom?.(schema.fields));
+    this.storedMerger = new Merger(rules, this.groups.stored, custom?.(this.groups.stored));
+  }
+
+  static async for(transaction: Transaction, merge: RowMerge | undefined, onProgress?: ProgressCallback): Promise<TableWriter> {
+    const { settings, snapshot, definitions, signal } = transaction;
+    if (snapshot.schema.fields.length === 0) {throw invalid('The table has no columns yet. Create it with a schema');}
+    const [index, clustering, compactions] = await Promise.all([
+      chooseIndex(settings, snapshot, definitions), pendingClusterings(snapshot.timeline, signal), pendingCompactions(snapshot.timeline, signal),
+    ]);
+    return new TableWriter(transaction, index, merge, clustering, new Set(compactions.keys()), onProgress);
+  }
+
+  get fields(): readonly HudiField[] {return this.format.schema.fields;}
+
+  private report(files: number, rows: number): void {
+    this.rowsWritten += rows;
+    this.onProgress?.({ operation: 'write', phase: 'writing', filesProcessed: files, rowsProcessed: this.rowsWritten });
+  }
+
+  private storedValues(batch: WriteBatch, row: number, partition: string): unknown[] {
+    return [...this.groups.metaWidth > 0 ? [this.transaction.instant, null, batch.keys[row], partition, null] : [], ...batch.values(row)];
+  }
+
+  /** A row of the batch, as the merge rules see it next to a row of a file. */
+  private change(batch: WriteBatch, row: number, partition: string): Change {
+    const own = this.storedMerger.row(this.storedValues(batch, row, partition));
+    return batch.deleted.has(row) ? { ...own, deleted: true } : own;
+  }
+
+  private async rewrite(slice: FileSlice, edit: (batch: StoredBatch) => Edits, rows?: Parameters<GroupWriter['rewrite']>[2]): Promise<void> {
+    this.touched.add(groupKey(slice.partition, slice.fileId));
+    this.take(slice, await this.groups.rewrite(slice, edit, rows));
+  }
+
+  private take({ partition, fileId }: FileSlice, changed: ChangedGroup | undefined): void {
+    if (!changed) {return;}
+    this.files.push(changed.file);
+    if (this.hasRecordIndex) {
+      if (changed.removed.length > 0) {this.removed.push({ partition, keys: changed.removed });}
+      if (changed.added.length > 0) {this.added.push({ partition, fileId, keys: changed.added });}
+    }
+    this.report(this.files.length, changed.file.stat.numWrites);
+  }
+
+  /** Rewrites a group with the rules of the table. Rows whose key is not in the group come at its end. */
+  private rewriteMerged(slice: FileSlice, batch: WriteBatch, { rows, removals }: GroupEdit, queue: RowQueue | undefined): Promise<void> {
+    const { storedMerger } = this;
+    const edits = new Map(rows.map((row) => [batch.keys[row] as string, row]));
+    const left = new Set(rows);
+    return this.rewrite(slice, ({ rows: count, columns, keys }) => {
+      const changed = new Map<number, readonly unknown[] | null>();
+      if (edits.size === 0 && removals.size === 0) {return changed;}
+      for (let at = 0; at < count; at++) {
+        const key = keys[at] as string;
+        const row = edits.get(key);
+        if (row === undefined) {
+          if (removals.has(key)) {changed.set(at, null);}
+          continue;
+        }
+        left.delete(row);
+        const older = columns.map((column) => column[at]);
+        const result = storedMerger.apply(older, this.change(batch, row, slice.partition));
+        if (result !== older) {changed.set(at, result);}
+      }
+      return changed;
+    }, { queue, rest: () => new RowQueue(batch, [...left].filter((row) => !batch.deleted.has(row))) });
+  }
+
+  /** Appends changes to a group's log. */
+  private async log(slice: FileSlice, batch: WriteBatch, { rows, removals }: GroupEdit): Promise<void> {
+    const { partition, fileId } = slice;
+    this.touched.add(groupKey(partition, fileId));
+    const gone = this.hasRecordIndex ? await this.deletedKeys(slice, batch, rows) : [];
+    this.files.push(await this.groups.append(slice, batch, rows, removals));
+    if (this.hasRecordIndex) {
+      if (removals.size > 0 || gone.length > 0) {this.removed.push({ partition, keys: [...removals, ...gone] });}
+      // Other ways to find rows can bring a deleted key back, which the index does not have any more.
+      if (this.index.kind !== 'records') {
+        const keys = rows.filter((row) => !batch.deleted.has(row)).map((row) => batch.keys[row] as string);
+        if (keys.length > 0) {this.added.push({ partition, fileId, keys });}
+      }
+    }
+    this.report(this.files.length, rows.length + removals.size);
+  }
+
+  /**
+   * Whether some rows bring back keys that the group's log deletes. In a log, such a row would compete with the deleted one that is still
+   * in the base file, so the group gets a new base file instead.
+   */
+  private async revives(slice: FileSlice, batch: WriteBatch, rows: readonly number[]): Promise<boolean> {
+    const { transaction: { snapshot, signal }, merge, index, compacting } = this;
+    if (index.kind === 'records' || compacting.has(groupKey(slice.partition, slice.fileId)) || !await logsHave(snapshot, slice, 'numDeletes', signal)) {return false;}
+    const deleted = await keysDeletedInLogs(snapshot, slice, signal);
+    const doubtful = new Set(rows.filter((row) => !batch.deleted.has(row)).map((row) => batch.keys[row] as string).filter((key) => deleted.has(key)));
+    if (doubtful.size === 0) {return false;}
+    for await (const keys of sliceKeys(snapshot, slice, merge, signal)) {for (let at = 0; at < keys.length; at++) {doubtful.delete(keys[at] as string);}}
+    return doubtful.size > 0;
+  }
+
+  /** The keys of deletes that take a row away, rather than lose to a row with a higher ordering. */
+  private async deletedKeys(slice: FileSlice, batch: WriteBatch, rows: readonly number[]): Promise<string[]> {
+    const deletes = new Map(rows.filter((row) => batch.deleted.has(row)).map((row) => [batch.keys[row] as string, row]));
+    if (deletes.size === 0) {return [];}
+    const { transaction: { config }, merge, groups } = this;
+    const rules = config.mergeRules();
+    if (rules.mode === 'commit-time') {return [...deletes.keys()];}
+    const needed = new Set([RECORD_KEY_FIELD, ...config.recordKeyFields, ...Merger.requiredColumns(rules)].map((name) => name.split('.')[0]));
+    const slots = groups.stored.flatMap(({ name }, slot) => rules.mode === 'custom' || needed.has(name) ? [slot] : []);
+    const fields = slots.map((slot) => groups.stored[slot] as HudiField);
+    const merger = new Merger(rules, fields, merge && customMerge(merge)(fields));
+    const gone: string[] = [];
+    for await (const { rows: count, columns, keys } of groups.read(slice, fields)) {
+      for (let at = 0; at < count; at++) {
+        const key = keys[at] as string;
+        const row = deletes.get(key);
+        if (row === undefined) {continue;}
+        const values = this.storedValues(batch, row, slice.partition);
+        const change = { ...merger.row(slots.map((slot) => values[slot])), deleted: true };
+        if (merger.apply(columns.map((column) => column[at]), change) === null) {gone.push(key);}
+      }
+    }
+    return gone;
+  }
+
+  /**
+   * Writes changes to existing groups, and rows that are new. New rows fill up small files first. Tables that merge on read get one
+   * such file per partition at most.
+   */
+  async write(batch: WriteBatch, edits: ReadonlyMap<FileSlice, GroupEdit>, inserts: readonly number[]): Promise<void> {
+    const { transaction: { config, settings, snapshot, signal }, compacting, clustering, touched } = this;
+    checkNotClustering(edits.keys(), clustering);
+    const merges = config.type === 'merge-on-read';
+    const queues = new Map<string, RowQueue>();
+    const byPartition = new Map<string, number[]>();
+    for (const row of inserts) {
+      const partition = batch.partitions[row] as string;
+      const own = byPartition.get(partition);
+      if (own) {own.push(row);} else {byPartition.set(partition, [row]);}
+    }
+    for (const [partition, rows] of byPartition) {queues.set(partition, new RowQueue(batch, rows));}
+    const limit = this.buckets ? 0 : settings.number('hoodie.parquet.small.file.limit', 104_857_600, -Infinity);
+    const small = new Map<string, FileSlice[]>();
+    if (limit > 0 && queues.size > 0) {
+      const known = new Set(await snapshot.partitions(signal));
+      const partitions = [...queues.keys()].filter((partition) => known.has(partition));
+      const groups = new Map<string, Set<string>>();
+      for (const { partition, fileId } of await snapshot.fileGroups(partitions, signal)) {
+        const own = groups.get(partition);
+        if (own) {own.add(fileId);} else {groups.set(partition, new Set([fileId]));}
+      }
+      for (const slice of await snapshot.slices({ groups, signal })) {
+        const key = groupKey(slice.partition, slice.fileId);
+        if (!slice.base || slice.base.size >= limit || touched.has(key) || clustering.has(key) || merges && (compacting.has(key) || slice.logs.some(({ cdc }) => !cdc))) {continue;}
+        const own = small.get(slice.partition);
+        if (own) {own.push(slice);} else {small.set(slice.partition, [slice]);}
+      }
+      const names = new Map(Array.from(edits.keys(), (slice) => [groupKey(slice.partition, slice.fileId), slice]));
+      const isEdited = (slice: FileSlice): boolean => names.has(groupKey(slice.partition, slice.fileId));
+      for (const [partition, slices] of small) {
+        slices.sort((left, right) => Number(isEdited(right)) - Number(isEdited(left)) || (left.base?.size ?? 0) - (right.base?.size ?? 0));
+        small.set(partition, (merges ? slices.slice(0, 1) : slices).map((slice) => names.get(groupKey(slice.partition, slice.fileId)) ?? slice));
+      }
+    }
+    const isSmall = new Set([...small.values()].flat());
+    const none: GroupEdit = { rows: [], removals: new Set() };
+    await mapParallel([...edits], parallelFiles, async ([slice, edit]) => {
+      if (merges && !isSmall.has(slice) && !await this.revives(slice, batch, edit.rows)) {await this.log(slice, batch, edit); return;}
+      await this.rewriteMerged(slice, batch, edit, isSmall.has(slice) ? queues.get(slice.partition) : undefined);
+    });
+    await mapParallel([...small], parallelFiles, async ([partition, slices]) => {
+      const queue = queues.get(partition) as RowQueue;
+      for (const slice of slices) {if (queue.left > 0 && !edits.has(slice)) {await this.rewriteMerged(slice, batch, none, queue);}}
+    });
+    for (const queue of queues.values()) {await this.fresh.add(batch, queue.take());}
+  }
+
+  /** Whether updates can go into log files, whose rows go through the merge rules of the table once more. */
+  get canLogUpdates(): boolean {
+    const { mode, partial } = this.transaction.config.mergeRules();
+    return mode !== 'custom' && partial === undefined;
+  }
+
+  /** Whether a change to a row would get lost, because the row has a higher ordering. */
+  losesTo(newer: unknown[], older: unknown[]): boolean {
+    return this.merger.apply(older, this.merger.row(newer)) === older;
+  }
+
+  isDelete(values: unknown[]): boolean {
+    return this.merger.marksDeletes && this.merger.row(values).deleted;
+  }
+
+  /**
+   * Takes rows of the batch out of the groups of other partitions, by the merge rules. Rows that are done get into `placed`. Returns those
+   * to add in their new partition.
+   */
+  async moveRows(batch: WriteBatch, away: ReadonlyMap<FileSlice, readonly number[]>, placed: Set<number>, editOf: (slice: FileSlice) => GroupEdit): Promise<number[]> {
+    const { groups, storedMerger } = this;
+    const lost = new Set<number>();
+    const moved: number[] = [];
+    await mapParallel([...away], parallelFiles, async ([slice, rows]) => {
+      const wanted = new Map(rows.map((row) => [batch.keys[row] as string, row]));
+      for await (const { rows: count, columns, keys } of groups.read(slice)) {
+        for (let at = 0; at < count; at++) {
+          const key = keys[at] as string;
+          const row = wanted.get(key);
+          if (row === undefined || lost.has(row)) {continue;}
+          if (placed.has(row)) {editOf(slice).removals.add(key); continue;}
+          const partition = batch.partitions[row] as string;
+          const older = columns.map((column) => column[at]);
+          const result = storedMerger.apply(older, this.change(batch, row, partition));
+          placed.add(row);
+          // The row that is there wins, and stays where it is.
+          if (result === older) {lost.add(row); continue;}
+          editOf(slice).removals.add(key);
+          if (result) {moved.push(batch.push(result.slice(groups.metaWidth), key, partition));}
+        }
+      }
+    });
+    return moved;
+  }
+
+  /** Rejects taking out groups that a pending clustering reads. */
+  checkReplaceable(slices: readonly FileSlice[]): void {checkNotClustering(slices, this.clustering);}
+
+  /** Takes rows with a condition out of a group, or changes them. `edit` gets the rows of the merged group. */
+  async editGroup(slice: FileSlice, edit: (batch: StoredBatch) => Edits): Promise<void> {
+    checkNotClustering([slice], this.clustering);
+    if (this.compacting.has(groupKey(slice.partition, slice.fileId))) {
+      throw invalid(`A compaction of the file group ${slice.fileId} is pending. Run it before this change, which rewrites the group`);
+    }
+    await this.rewrite(slice, edit);
+  }
+
+  /** Finds rows of a batch that others wrote since the write began. */
+  clashes(batch: WriteBatch, inserts: readonly number[]): Draft['clashes'] {
+    const { transaction: { settings, definitions, signal }, merge, index } = this;
+    if (inserts.length === 0 || batch.keys.length === 0) {return undefined;}
+    return async (now, changed) => {
+      const wanted = { keys: batch.keys, partitions: index.scope === 'table' ? undefined : batch.partitions, rows: inserts };
+      const kind = index.kind === 'buckets' ? 'buckets' : 'files';
+      return (await new RowFinder(now, settings, definitions, merge, signal).find(wanted, kind, { among: changed })).size > 0;
+    };
+  }
+
+  /** Every key in some groups, for the record index. */
+  async removeKeys(slices: readonly FileSlice[]): Promise<void> {
+    if (!this.hasRecordIndex) {return;}
+    const { transaction: { snapshot, signal }, merge } = this;
+    await mapParallel(slices, parallelFiles, async (slice) => {
+      const keys: string[] = [];
+      for await (const own of sliceKeys(snapshot, slice, merge, signal)) {for (let at = 0; at < own.length; at++) {keys.push(own[at] as string);}}
+      if (keys.length > 0) {this.removed.push({ partition: slice.partition, keys });}
+    });
+  }
+
+  async draft(more: Pick<Draft, 'replaced' | 'overwrites' | 'clashes' | 'extra'> = {}): Promise<Draft | undefined> {
+    await this.fresh.finish();
+    const files = [...this.files, ...this.fresh.files];
+    if (files.length === 0 && (more.replaced?.size ?? 0) === 0) {return undefined;}
+    return { files, added: [...this.added, ...this.fresh.added], removed: this.removed, ...more };
+  }
+}

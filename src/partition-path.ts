@@ -14,6 +14,11 @@ export function escapePartition(value: string): string {
   return value.replace(escaped, (char) => `%${char.charCodeAt(0).toString(16).toUpperCase().padStart(2, '0')}`);
 }
 
+/** @internal A partition's folder as a part of the names of file groups, where dots, dashes and underscores separate things. */
+export function escapeGroupName(partition: string): string {
+  return escapePartition(partition).replace(/[._-]/gu, (sign) => `%${sign.charCodeAt(0).toString(16).toUpperCase()}`);
+}
+
 /** @internal */
 export function unescapePartition(value: string): string {
   return value.replace(/%([0-9a-f]{2})/giu, (_, code: string) => String.fromCharCode(Number.parseInt(code, 16)));

@@ -63,6 +63,11 @@ export class Timeline {
     return this.instants.filter(({ action, state }) => state === 'completed' && writeActions.has(action));
   }
 
+  /** The last time that the timeline knows. New instants have to be later. */
+  get latestTime(): string {
+    return this.instants.reduce((latest, { time, completionTime = '' }) => time > latest || completionTime > latest ? time > completionTime ? time : completionTime : latest, '');
+  }
+
   of(action: InstantAction, state?: StoredInstant['state']): StoredInstant[] {
     return this.instants.filter((instant) => instant.action === action && (state === undefined || instant.state === state));
   }

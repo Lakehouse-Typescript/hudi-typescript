@@ -1,3 +1,4 @@
+import { statsRange } from './column-range.js';
 import type { IndexDefinition } from './index-definitions.js';
 import type { ColumnStats, StatValue } from './metadata-record.js';
 import { MetadataPartition } from './metadata-table.js';
@@ -86,6 +87,14 @@ export function toColumnStats(
     file, column: name, min: wrap(min, type, version), max: wrap(max, type, version), values, nulls, size: bytes, plainSize: uncompressedBytes,
     deleted: false, tight, ...(version === 2 && { valueType: valueType(type) }),
   };
+}
+
+/** @internal What stored statistics say. Undefined when they leave out something. */
+export function fromColumnStats({ type }: HudiField, stats: ColumnStats): ColumnSummary | undefined {
+  const { values, nulls, size, plainSize } = stats;
+  const range = values === nulls ? undefined : statsRange(stats, type);
+  if (values !== nulls && !range) {return undefined;}
+  return { min: range?.min, max: range?.max, values, nulls, bytes: size, uncompressedBytes: plainSize };
 }
 
 /** @internal Takes the statistics of a file or partition away. */

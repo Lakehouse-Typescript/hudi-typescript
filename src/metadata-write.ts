@@ -2,18 +2,16 @@ import { nextInstant } from './clock.js';
 import type { CommitMetadata, WriteStat } from './commit-metadata.js';
 import { corrupt } from './errors.js';
 import { baseFileName, logFileName } from './file-names.js';
-import type { FileSlice } from './file-view.js';
 import { shardOf } from './hash.js';
 import { writeHFile } from './hfile.js';
 import { compareUtf8 } from './bytes.js';
 import { encodeDeleteBlock, encodeKeyedBlock, joinBlocks } from './log-write.js';
 import { ALL_PARTITIONS_KEY, encodeMetadata, MetadataKind, metadataSchemaText } from './metadata-record.js';
 import type { MetadataRecord } from './metadata-record.js';
-import { METADATA_FOLDER, MetadataPartition } from './metadata-table.js';
+import { indexGroupPrefix, METADATA_FOLDER } from './metadata-table.js';
 import type { MetadataTable } from './metadata-table.js';
 import { mapParallel } from './parallel.js';
 import { markPartition } from './partition-files.js';
-import { escapePartition } from './partition-path.js';
 import { formatProperties } from './properties.js';
 import { requireWritable } from './storage.js';
 import type { WritableStorage } from './storage.js';
@@ -38,18 +36,8 @@ export interface IndexStart extends IndexChanges {
   readonly groups: number;
 }
 
-const filePrefixes: Readonly<Record<string, string>> = {
-  [MetadataPartition.files]: 'files-', [MetadataPartition.columnStats]: 'col-stats-', [MetadataPartition.partitionStats]: 'partition-stats-',
-  [MetadataPartition.bloomFilters]: 'bloom-filters-', [MetadataPartition.recordIndex]: 'record-index-',
-};
-
-function groupPrefix(partition: string, dataPartition?: string): string {
-  const prefix = filePrefixes[partition] ?? `${partition.replaceAll('_', '-')}-`;
-  return dataPartition === undefined ? prefix : `${prefix}${escapePartition(dataPartition === '' ? '.' : dataPartition)}-`;
-}
-
 function groupId(index: number, partition: string, dataPartition?: string): string {
-  return `${groupPrefix(partition, dataPartition)}${String(index).padStart(4, '0')}-0`;
+  return `${indexGroupPrefix(partition, dataPartition)}${String(index).padStart(4, '0')}-0`;
 }
 
 const token = '0-0-0';
@@ -152,16 +140,20 @@ export class MetadataWriter {
   /** Takes back what an unfinished commit of the table left in the metadata table. */
   async undo(instant: string, partitions: readonly string[]): Promise<void> {
     const { storage, config } = this;
-    // The completed file goes first, so readers stop using the rows before they are gone.
     const files = (await storage.list(config.timelineFolder)).map(({ name }) => name).filter((name) => name.startsWith(`${instant}_`) || name.startsWith(`${instant}.`));
-    for (const name of files.sort((left, right) => Number(right.includes('_')) - Number(left.includes('_')) || (left < right ? -1 : 1))) {
-      await storage.remove(`${config.timelineFolder}/${name}`);
-    }
+    if (files.length === 0) {return;}
+    // Readers stop using the rows before they are gone. The requested file goes last, so an interrupted removal can go on.
+    const removeAll = async (test: (name: string) => boolean): Promise<void> => {
+      for (const name of files.filter(test)) {await storage.remove(`${config.timelineFolder}/${name}`);}
+    };
+    await removeAll((name) => name.includes('_'));
     await mapParallel(partitions, 8, async (partition) => {
       for (const { name } of await storage.list(partition)) {
         if (name.startsWith('.') && name.includes(`_${instant}.log.`)) {await storage.remove(`${partition}/${name}`);}
       }
     });
+    await removeAll((name) => name.endsWith('.inflight'));
+    await removeAll((name) => name.endsWith('.requested'));
   }
 
   /** Records what one commit of the table changed. */
@@ -199,13 +191,9 @@ export class MetadataWriter {
   }
 
   private async groupsOf(table: MetadataTable, partition: string, dataPartition?: string): Promise<string[]> {
-    const groups = (await table.groups(partition)).map(({ fileId }: FileSlice) => fileId);
-    if (dataPartition === undefined) {
-      if (groups.length === 0) {throw corrupt(`The metadata table lists the partition ${partition}, which has no files`);}
-      return groups;
-    }
-    const prefix = groupPrefix(partition, dataPartition);
-    const own = groups.filter((fileId) => fileId.startsWith(prefix) && /^\d{4}-0$/u.test(fileId.slice(prefix.length)));
-    return own.length > 0 ? own : [groupId(0, partition, dataPartition)];
+    const slices = dataPartition === undefined ? await table.groups(partition) : await table.partitionGroups(partition, dataPartition);
+    if (slices.length > 0) {return slices.map(({ fileId }) => fileId);}
+    if (dataPartition === undefined) {throw corrupt(`The metadata table lists the partition ${partition}, which has no files`);}
+    return [groupId(0, partition, dataPartition)];
   }
 }

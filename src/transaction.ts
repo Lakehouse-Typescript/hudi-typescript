@@ -1,0 +1,256 @@
+import { nextInstant, sleep } from './clock.js';
+import type { CommitMetadata, WriteStat } from './commit-metadata.js';
+import { checkConflicts } from './conflicts.js';
+import { schemaName } from './create-table.js';
+import type { Draft } from './draft.js';
+import { HudiCommitConflictError, HudiError, UnsupportedHudiFeatureError } from './errors.js';
+import { Heartbeat } from './heartbeat.js';
+import { IndexDefinitions } from './index-definitions.js';
+import { checkIndexes, indexChanges, statisticsFields, withSchema } from './index-update.js';
+import type { InstantAction } from './instant.js';
+import { acquireLock } from './locks.js';
+import type { HudiLock } from './locks.js';
+import { Markers, removeMarkers } from './markers.js';
+import type { Marker } from './markers.js';
+import { MetadataTable } from './metadata-table.js';
+import { MetadataWriter } from './metadata-write.js';
+import { mapParallel } from './parallel.js';
+import { markPartition } from './partition-files.js';
+import { pendingRollbacks, rollbackFailedWrites } from './rollback.js';
+import { EVOLVED_SCHEMA_KEY, printEvolvedSchema } from './schema-evolution.js';
+import { printAvroSchema } from './schema.js';
+import type { HudiStruct } from './schema.js';
+import { Settings } from './settings.js';
+import { Snapshot } from './snapshot.js';
+import { joinKey, requireWritable } from './storage.js';
+import type { WritableStorage } from './storage.js';
+import { checkReadable, noTable, readTableConfig } from './table-config.js';
+import type { TableConfig } from './table-config.js';
+import { SCHEMA_KEY } from './table-schema.js';
+import { encodeCommit, noCommitDetails, TimelineWriter } from './timeline-write.js';
+import { loadTimeline } from './timeline.js';
+import type { Timeline } from './timeline.js';
+import type { WriteContext } from './write-context.js';
+
+/** @internal Rejects tables that this package only reads. */
+export function checkWritable(config: TableConfig, location: string): void {
+  checkReadable(config, location);
+  const { version } = config;
+  if (version < 8) {throw new UnsupportedHudiFeatureError(`The table at ${location} has version ${version}. Writing needs version 8 or 9, which Hudi 1.0 and later upgrade to`);}
+  const format = config.get('hoodie.table.base.file.format')?.toUpperCase() ?? 'PARQUET';
+  if (format !== 'PARQUET') {throw new UnsupportedHudiFeatureError(`The table at ${location} has ${format} base files. Writing needs Parquet`);}
+  if (config.dropsPartitionColumns) {throw new UnsupportedHudiFeatureError(`The files of the table at ${location} leave out the partition columns. Such a table is only read`);}
+  if (config.get('hoodie.bootstrap.base.path')) {throw new UnsupportedHudiFeatureError(`The table at ${location} is a bootstrapped one, which is only read`);}
+  checkIndexes(config);
+}
+
+/** @internal The table as a writer finds it under the lock. */
+export async function openForWrite(storage: WritableStorage, given: ReadonlyMap<string, string>, signal?: AbortSignal): Promise<{ timeline: Timeline; settings: Settings }> {
+  const config = await readTableConfig(storage, signal);
+  if (!config) {throw noTable(storage.location);}
+  checkWritable(config, storage.location);
+  return { timeline: await loadTimeline(storage, config, signal), settings: new Settings(config, given) };
+}
+
+/** @internal */
+export async function withLock<Result>(context: WriteContext, settings: Settings, task: (lock: HudiLock) => Promise<Result>): Promise<Result> {
+  const lock = await acquireLock(requireWritable(context.storage), settings, context.lock, context.signal);
+  try {return await task(lock);} finally {await lock.release();}
+}
+
+/** @internal A write between the moment its instant is on the timeline and its commit. */
+export class Transaction {
+  private readonly markers: Markers;
+  private readonly partitions = new Map<string, Promise<void>>();
+  private readonly created: string[] = [];
+  private fileCount = 0;
+
+  constructor(
+    readonly storage: WritableStorage, readonly snapshot: Snapshot, readonly settings: Settings, readonly definitions: IndexDefinitions,
+    readonly instant: string, readonly action: InstantAction, readonly heartbeat: Heartbeat, readonly signal: AbortSignal | undefined,
+  ) {
+    this.markers = new Markers(storage, instant);
+  }
+
+  get config(): TableConfig {return this.settings.config;}
+
+  /** The next file's write token. Its first part also numbers the rows of the file. */
+  nextToken(): string {return `${this.fileCount++}-0-0`;}
+
+  /** Writes a data file that is known to others as one of this commit before it exists. */
+  async writeFile(partition: string, name: string, kind: Marker['kind'], contents: Uint8Array): Promise<void> {
+    const { signal, storage } = this;
+    signal?.throwIfAborted();
+    const path = joinKey(partition, name);
+    await this.markers.add([{ path, kind }]);
+    let marked = this.partitions.get(partition);
+    if (!marked) {
+      marked = markPartition(storage, partition, this.instant, signal);
+      this.partitions.set(partition, marked);
+    }
+    await marked;
+    this.created.push(path);
+    await storage.replace(path, contents, signal);
+  }
+
+  /** Takes back everything, as if the write had never begun. Whatever it cannot take back is left to the next writer. */
+  async abort(): Promise<void> {
+    const { storage, config, instant, action, created } = this;
+    try {
+      await mapParallel(created, 32, async (path) => storage.remove(path));
+      if (config.metadataPartitions.length > 0) {await new MetadataWriter(storage, config).undo(instant, config.metadataPartitions);}
+      await new TimelineWriter(storage, config).remove(instant, action);
+      await removeMarkers(storage, instant);
+    } catch {/* The next writer rolls the instant back. */}
+    await this.heartbeat.stop();
+  }
+}
+
+/** @internal What a write asks the timeline for. */
+export interface TransactionStart {
+  readonly action: 'commit' | 'deltacommit' | 'replacecommit';
+  /** Hudi's name for what is being done, such as `UPSERT`. */
+  readonly operation: string;
+  /** Contents of the requested file. */
+  readonly plan?: Uint8Array | undefined;
+}
+
+/** Puts a new instant on the timeline, after cleaning up behind writers that are gone. */
+async function begin(context: WriteContext, startOf: (config: TableConfig) => TransactionStart): Promise<Transaction & { readonly operation: string }> {
+  const { signal, given } = context;
+  const storage = requireWritable(context.storage);
+  const known = await readTableConfig(storage, signal);
+  if (!known) {throw noTable(storage.location);}
+  checkWritable(known, storage.location);
+  const { transaction, timeline } = await withLock(context, new Settings(known, given), async () => {
+    const opened = await openForWrite(storage, given, signal);
+    const { settings } = opened;
+    let { timeline } = opened;
+    if (await rollbackFailedWrites(timeline, storage, settings, signal)) {timeline = await loadTimeline(storage, timeline.config, signal);}
+    const { config } = timeline;
+    const { action, operation, plan } = startOf(config);
+    const instant = nextInstant(config.zone, timeline.latestTime);
+    const writer = new TimelineWriter(storage, config);
+    const heartbeat = await Heartbeat.start(storage, instant, settings);
+    try {
+      await writer.request(instant, action, plan);
+      await writer.start(instant, action, encodeCommit(action, { ...noCommitDetails, operation }));
+    } catch (error) {
+      await writer.remove(instant, action).catch(() => undefined);
+      await heartbeat.stop();
+      throw error;
+    }
+    return { timeline, transaction: { settings, instant, action, operation, heartbeat } };
+  });
+  const { settings, instant, action, operation, heartbeat } = transaction;
+  try {
+    const [snapshot, definitions] = await Promise.all([Snapshot.at(timeline, { signal }), IndexDefinitions.load(storage, timeline.config, signal)]);
+    return Object.assign(new Transaction(storage, snapshot, settings, definitions, instant, action, heartbeat, signal), { operation });
+  } catch (error) {
+    await new Transaction(storage, undefined as never, settings, undefined as never, instant, action, heartbeat, signal).abort();
+    throw error;
+  }
+}
+
+function byPartition(files: Draft['files']): Map<string, WriteStat[]> {
+  const stats = new Map<string, WriteStat[]>();
+  for (const { stat } of files) {
+    const own = stats.get(stat.partitionPath);
+    if (own) {own.push(stat);} else {stats.set(stat.partitionPath, [stat]);}
+  }
+  return stats;
+}
+
+/** @internal The table's schema in the form in which commits carry it. */
+export function schemaText(config: TableConfig, schema: HudiStruct): string {
+  return printAvroSchema(schema, schema.name ?? schemaName(config));
+}
+
+/** Makes a write visible, if it still fits the table. */
+async function finish(context: WriteContext, transaction: Transaction & { readonly operation: string }, draft: Draft): Promise<void> {
+  const { storage, snapshot, instant, action, operation, heartbeat, signal } = transaction;
+  await withLock(context, transaction.settings, async (lock) => {
+    signal?.throwIfAborted();
+    const { timeline, settings } = await openForWrite(storage, context.given, signal);
+    const { config } = timeline;
+    const own = timeline.instants.find(({ time }) => time === instant);
+    const isTargeted = [...(await pendingRollbacks(timeline, storage, signal)).values()].some((plan) => plan?.time === instant);
+    if (own?.state !== 'inflight' || isTargeted || heartbeat.isExpired) {
+      throw new HudiCommitConflictError(`Another writer took commit ${instant} for a failed one and rolled it back`);
+    }
+    const [now, metadata] = await Promise.all([Snapshot.at(timeline, { metadata: false, signal }), MetadataTable.open(timeline, signal)]);
+    await checkConflicts(snapshot, now, draft, instant, signal);
+    const schema = draft.schema ?? snapshot.schema;
+    if (metadata) {
+      let definitions = await IndexDefinitions.load(storage, config, signal);
+      if (draft.schema) {
+        definitions = withSchema(definitions, config, snapshot.schema, draft.schema, settings);
+        if (definitions.names.length > 0) {await definitions.save(storage, config);}
+      }
+      const fields = statisticsFields(config, schema, definitions, settings);
+      const changes = await indexChanges({ instant, draft, now, metadata, fields, definitions });
+      await new MetadataWriter(storage, config).commit(instant, changes, metadata);
+    }
+    const versions = snapshot.versions?.current;
+    const details: CommitMetadata = {
+      stats: byPartition(draft.files), replaced: draft.replaced ?? new Map(), operation, compacted: false,
+      extra: new Map([
+        [SCHEMA_KEY, schemaText(config, schema)], ...(versions ? [[EVOLVED_SCHEMA_KEY, printEvolvedSchema(versions)] as const] : []), ...draft.extra ?? [],
+      ]),
+    };
+    if (!lock.isHeld()) {throw new HudiError('LOCK_TIMEOUT', `The lock of ${storage.location} was lost before commit ${instant} could complete`);}
+    const completion = nextInstant(config.zone, timeline.latestTime);
+    await complete(new TimelineWriter(storage, config), instant, action, completion, encodeCommit(action as TransactionStart['action'], details));
+  });
+}
+
+/** A write that failed may have arrived all the same. */
+async function complete(timeline: TimelineWriter, instant: string, action: InstantAction, completion: string, contents: Uint8Array): Promise<void> {
+  try {await timeline.complete(instant, action, completion, contents);} catch (error) {
+    let found: boolean;
+    try {found = await timeline.storage.stat(joinKey(timeline.config.timelineFolder, `${instant}_${completion}.${action}`)) !== undefined;} catch {
+      throw new UnknownOutcomeError(instant, error);
+    }
+    if (!found) {throw error;}
+  }
+}
+
+/** The storage did not say whether the commit arrived, so its files have to stay. */
+class UnknownOutcomeError extends HudiError<'IO_FAILURE'> {
+  constructor(instant: string, cause: unknown) {
+    super('IO_FAILURE', `The storage failed while commit ${instant} was completed. Look for it in the table's history before you repeat the write`, { cause });
+  }
+}
+
+/** How often a write runs again after a conflict. */
+const retries = 'hoodie.write.num.retries.on.conflict.failures';
+
+/**
+ * @internal Runs a write: `work` writes files and says what changes. When another writer got ahead with a change to the same rows,
+ * the write runs again on the new state, as long as `canRepeat` allows it. Returns the instant, or undefined when there was nothing to write.
+ */
+export async function transact(
+  context: WriteContext, startOf: (config: TableConfig) => TransactionStart, work: (transaction: Transaction) => Promise<Draft | undefined>,
+  canRepeat: () => boolean = () => true,
+): Promise<string | undefined> {
+  for (let attempt = 1; ; attempt++) {
+    const transaction = await begin(context, startOf);
+    try {
+      const draft = await work(transaction);
+      if (!draft) {
+        await transaction.abort();
+        return undefined;
+      }
+      await finish(context, transaction, draft);
+      await transaction.heartbeat.stop();
+      await removeMarkers(transaction.storage, transaction.instant);
+      return transaction.instant;
+    } catch (error) {
+      if (error instanceof UnknownOutcomeError) {await transaction.heartbeat.stop(); throw error;}
+      await transaction.abort();
+      if (!(error instanceof HudiCommitConflictError) || !canRepeat() || attempt > transaction.settings.number(retries, 9)) {throw error;}
+      // Writers that got in each other's way come back at different times.
+      await sleep(Math.random() * Math.min(5000, 50 * 2 ** attempt), context.signal);
+    }
+  }
+}

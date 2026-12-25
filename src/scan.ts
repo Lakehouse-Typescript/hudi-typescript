@@ -113,7 +113,7 @@ export function fileIds(stats: Iterable<readonly [partition: string, files: read
 }
 
 /** @internal */
-export interface ReaderOptions extends Pick<SlicePlan, 'within' | 'condition' | 'signal'> {
+export interface ReaderOptions extends Pick<SlicePlan, 'within' | 'condition' | 'blobContent' | 'signal'> {
   readonly merge: RowMerge | undefined;
 }
 
