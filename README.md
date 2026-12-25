@@ -1,1 +1,106 @@
 # hudi-typescript
+
+[![npm version](https://img.shields.io/npm/v/hudi-typescript)](https://www.npmjs.com/package/hudi-typescript)
+[![license](https://img.shields.io/npm/l/hudi-typescript)](https://github.com/Lakehouse-Typescript/hudi-typescript/blob/main/LICENSE)
+[![TypeScript types](https://img.shields.io/npm/types/hudi-typescript)](https://www.npmjs.com/package/hudi-typescript)
+
+Read and write Apache Hudi tables with TypeScript or JavaScript. A Hudi table
+keeps rows in Parquet files, finds them by their keys, and records every
+change on a timeline. This package runs on Node.js, Bun, and Deno, reads tables
+in browsers, and shares tables with Spark and hudi-rs.
+
+[Quick start](#quick-start) · [Guide](#documentation) · [Development](#development) · [License](#license)
+
+## Quick start
+
+Use Node.js 22.15 or later, Bun, or Deno. Install the package:
+
+```sh
+npm install hudi-typescript
+```
+
+Save this example as `example.mjs` in your app, then run `node example.mjs`.
+
+```js
+import { createTable, s } from 'hudi-typescript';
+
+const schema = s.struct({
+  id: s.string(),
+  city: s.string(),
+  fare: s.double(),
+  ts: s.long(),
+});
+
+const trips = await createTable('./trips', schema, {
+  type: 'merge-on-read',
+  recordKey: 'id',
+  partitionBy: 'city',
+  orderingFields: 'ts',
+});
+
+const first = await trips.upsert([
+  { id: 'a', city: 'hanoi', fare: 4.5, ts: 1 },
+  { id: 'b', city: 'paris', fare: 12, ts: 1 },
+]);
+const second = await first.upsert([{ id: 'a', city: 'hanoi', fare: 5, ts: 2 }]);
+
+console.log(await second.read({ columns: ['id', 'fare'], where: 'fare < 10' }));
+```
+
+`createTable()` creates the table folder. `upsert()` adds rows and replaces
+those with the same key, then returns a handle to the table as it is after the
+commit. `read()` returns rows, typed by the schema.
+
+## What you can do
+
+- Create and open copy-on-write and merge-on-read tables, and `append`,
+  `upsert`, `update`, `delete`, or `overwrite` rows.
+- Read with column selection and SQL filters that skip partitions, files, and
+  row groups, as rows or as column vectors.
+- Look rows up by key, travel back in time, read what changed since a commit,
+  and follow each insert, update, and delete with the row before and after.
+- Compact, cluster, clean, savepoint, and restore tables.
+- Build record, secondary, expression, column statistics, and Bloom filter
+  indexes, or spread rows over buckets.
+- Add, drop, rename, move, and widen columns.
+- Write from several processes at once, next to Spark and hudi-rs.
+- Keep tables on disk, in S3, R2, Google Cloud Storage, or Azure Blob Storage,
+  and read them over HTTP. The `hudi-typescript/browser` entry reads tables in
+  browsers and edge workers.
+- Use any `hoodie.*` setting by its own name as an option.
+- Inspect a table with `npx hudi-typescript inspect ./trips`.
+
+It reads tables of Hudi 0.14 up to 1.2 (table versions 6, 8, and 9) and writes
+versions 9 and 8, for Hudi 1.0 and later.
+
+## Documentation
+
+- [Usage guide](https://github.com/Lakehouse-Typescript/hudi-typescript/blob/main/docs/guide.md):
+  create, read, change, and maintain tables, storage, indexes, and work with
+  other engines.
+- [Parity tests](https://github.com/Lakehouse-Typescript/hudi-typescript/blob/main/parity/README.md):
+  compare results with Spark and hudi-rs, and measure speed.
+- [Changelog](https://github.com/Lakehouse-Typescript/hudi-typescript/blob/main/CHANGELOG.md)
+
+## Development
+
+Run the build and the tests from the repository root:
+
+```sh
+npm ci
+npm test
+```
+
+## Lakehouse TypeScript ecosystem
+
+Open-source data infrastructure libraries for TypeScript and JavaScript.
+
+- [iceberg-typescript](https://www.npmjs.com/package/iceberg-typescript) — Apache Iceberg tables.
+- [delta-typescript](https://www.npmjs.com/package/delta-typescript) — Delta Lake tables.
+- [lance-typescript](https://www.npmjs.com/package/lance-typescript) — Lance datasets.
+- [parquet-typescript](https://www.npmjs.com/package/parquet-typescript) — Parquet files.
+- [avro-type](https://www.npmjs.com/package/avro-type) — Avro files and serialization.
+
+## License
+
+[Apache License 2.0](https://github.com/Lakehouse-Typescript/hudi-typescript/blob/main/LICENSE)
