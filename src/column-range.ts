@@ -62,13 +62,17 @@ function statValue(value: StatValue, stats: ColumnStats, type: HudiType): unknow
   return convert(value.value);
 }
 
+// The statistics of hudi-rs leave out NaN, and it names all of its files like this.
+const rustFile = /_\d+-0-0(?:[_.]|$)/u;
+
 /** @internal What the statistics index says about a column of the type. Undefined when that is nothing. */
 export function statsRange(stats: ColumnStats, type: HudiType): ValueRange | undefined {
   const { min, max, nulls, values } = stats;
   if (!min && !max) {return nulls > 0 && nulls >= values ? { nulls: true, values: false } : undefined;}
   if (!min || !max) {return undefined;}
   const [low, high] = [statValue(min, stats, type), statValue(max, stats, type)];
-  return low === undefined || high === undefined ? undefined : { min: low, max: high, nulls: nulls > 0, values: true };
+  if (low === undefined || high === undefined) {return undefined;}
+  return { min: low, max: high, nulls: nulls > 0, values: true, heedsNaN: max.type !== 'float' && max.type !== 'double' || !rustFile.test(stats.file) };
 }
 
 /** @internal The range of the values in either of two ranges. */
@@ -80,7 +84,7 @@ export function joinRanges(left: ValueRange, right: ValueRange, compare: (left: 
   return {
     min: left.min === undefined || right.min === undefined ? undefined : compare(left.min, right.min) <= 0 ? left.min : right.min,
     max: left.max === undefined || right.max === undefined ? undefined : compare(left.max, right.max) >= 0 ? left.max : right.max,
-    nulls, values: true, mightHave: first && second && ((value) => first(value) || second(value)),
+    nulls, values: true, heedsNaN: left.heedsNaN && right.heedsNaN, mightHave: first && second && ((value) => first(value) || second(value)),
   };
 }
 

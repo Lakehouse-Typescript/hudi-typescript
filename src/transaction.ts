@@ -93,7 +93,7 @@ export class Transaction {
   get config(): TableConfig {return this.settings.config;}
 
   /** The next file's write token. Its first part also numbers the rows of the file. */
-  nextToken(): string {return `${this.fileCount++}-0-0`;}
+  nextToken(): string {return `${this.fileCount++}-0-1`;}
 
   /** Writes a data file that is known to others as one of this commit before it exists. */
   async writeFile(partition: string, name: string, kind: Marker['kind'], contents: Uint8Array): Promise<void> {

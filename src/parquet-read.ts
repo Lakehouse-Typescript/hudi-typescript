@@ -265,7 +265,7 @@ function leafOf(tree: SchemaTree, path: readonly string[]): SchemaElement | unde
 
 const signed = new Set(['INT32', 'INT64']);
 
-function chunkRange(element: SchemaElement, stored: parquetTypes.Statistics, rows: number, type: HudiType): ValueRange | undefined {
+function chunkRange(element: SchemaElement, stored: parquetTypes.Statistics & { readonly nan_count?: bigint | undefined }, rows: number, type: HudiType, creator = ''): ValueRange | undefined {
   if (stored.null_count === undefined) {return undefined;}
   const nulls = stored.null_count > 0n;
   if (stored.null_count === BigInt(rows)) {return { nulls, values: false };}
@@ -280,7 +280,10 @@ function chunkRange(element: SchemaElement, stored: parquetTypes.Statistics, row
     // A bound cut short within a character.
     return typeof value === 'string' && value.includes('\ufffd') ? undefined : convert(value);
   });
-  return low === undefined || high === undefined ? undefined : { min: low, max: high, nulls, values: true };
+  if (low === undefined || high === undefined) {return undefined;}
+  // Without a count of NaN, only the Java library is known to take it for the biggest value.
+  const heedsNaN = own !== 'float' && own !== 'double' || (stored.nan_count === undefined ? creator.startsWith('parquet-mr ') : stored.nan_count === 0n);
+  return { min: low, max: high, nulls, values: true, heedsNaN };
 }
 
 /** Where the pages of a column are in the file. */
@@ -368,7 +371,7 @@ export class ParquetFile {
     return (column, type) => {
       const chunk = chunks.find(({ meta_data: data }) => data?.path_in_schema.join('.') === column)?.meta_data;
       const element = chunk && leafOf(this.tree, chunk.path_in_schema);
-      return element && chunk.statistics && chunkRange(element, chunk.statistics, group.rows, type);
+      return element && chunk.statistics && chunkRange(element, chunk.statistics, group.rows, type, this.metadata.created_by);
     };
   }
 
@@ -376,7 +379,7 @@ export class ParquetFile {
   summary(group: RowGroupInfo, { name, type }: Pick<HudiField, 'name' | 'type'>): ColumnSummary | undefined {
     const chunk = this.metadata.row_groups[group.index]?.columns.find(({ meta_data: data }) => data?.path_in_schema.join('.') === name)?.meta_data;
     const range = chunk && this.ranges(group)(name, type);
-    if (!range) {return undefined;}
+    if (!range || !range.heedsNaN && range.values) {return undefined;}
     const { statistics, total_compressed_size: size, total_uncompressed_size: plainSize } = chunk;
     return {
       min: range.min, max: range.max, values: group.rows, nulls: Number(statistics?.null_count ?? 0n), bytes: Number(size), uncompressedBytes: Number(plainSize),

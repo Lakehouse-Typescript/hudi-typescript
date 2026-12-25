@@ -54,6 +54,8 @@ export interface ValueRange {
   readonly nulls: boolean;
   /** False when every value is null. */
   readonly values: boolean;
+  /** For columns of floats: true if `max` is NaN in case any value is. Many writers leave NaN out of the statistics without a word. */
+  readonly heedsNaN?: boolean | undefined;
   /** False only for a value that is not there. */
   readonly mightHave?: ((value: unknown) => boolean) | undefined;
 }
@@ -245,11 +247,11 @@ function bindComparison(operand: Operand, op: Comparison, input: unknown): Bound
 }
 
 function comparisonOutcomes(kind: string, op: Comparison, { value, compare, isFiner = false }: Literal): RangeOutcomes {
-  return ({ min, max, mightHave }) => {
+  return ({ min, max, mightHave, heedsNaN }) => {
     if ((op === 'eq' || op === 'neq') && !isFiner && mightHave && !mightHave(value)) {return op === 'eq' ? FALSE : TRUE;}
     const low = min === undefined ? -Infinity : compare(min, value);
-    // Writers leave NaN out of the statistics, and it is bigger than any other number.
-    const high = max === undefined || floats.has(kind) ? Infinity : compare(max, value);
+    // NaN is bigger than any other number.
+    const high = max === undefined || floats.has(kind) && !heedsNaN ? Infinity : compare(max, value);
     const [canMatch, canFail] = op === 'eq' ? [low <= 0 && high >= 0, low < 0 || high > 0]
       : op === 'neq' ? [low < 0 || high > 0, low <= 0 && high >= 0]
         : op === 'lt' || op === 'lte' ? [holds(low, op), !holds(high, op)] : [holds(high, op), !holds(low, op)];
