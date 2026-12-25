@@ -36,7 +36,7 @@ export async function schemaFromFiles(timeline: Timeline, until: string | undefi
       const stat = file && await storage.stat(file.path, signal);
       if (!stat) {continue;}
       if (file.kind === 'base') {
-        const stored = await openBaseFile(storage, { ...file, size: stat.size }, { signal });
+        const stored = await openBaseFile(timeline, { ...file, size: stat.size }, { signal });
         const text = stored.property('parquet.avro.schema');
         return text ? cachedSchema(text) : stored.schema;
       }

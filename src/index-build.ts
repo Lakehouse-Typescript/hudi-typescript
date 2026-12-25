@@ -219,7 +219,7 @@ export class IndexBuilder {
 
   private async bloomFilter({ now, settings }: IndexSource, file: BaseFile): Promise<MetadataRecord> {
     const { merge, signal } = this;
-    const stored = await openBaseFile(now.storage, file, { signal });
+    const stored = await openBaseFile(now.timeline, file, { signal });
     const record = (type: string, text: string): MetadataRecord =>
       ({ kind: MetadataKind.bloomFilter, bloomFilter: { type, instant: file.instant, bytes: encodeUtf8(text), deleted: false } });
     const text = stored.property(BLOOM_FILTER_FOOTER_KEY) ?? stored.property(OLD_BLOOM_FILTER_FOOTER_KEY);

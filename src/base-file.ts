@@ -1,4 +1,5 @@
 import { BLOOM_FILTER_FOOTER_KEY, BLOOM_FILTER_TYPE_FOOTER_KEY, parseBloomFilter } from './bloom-filter.js';
+import { BootstrappedFile, isSkeleton, sourceOf } from './bootstrap.js';
 import { UnsupportedHudiFeatureError } from './errors.js';
 import type { BaseFile } from './file-names.js';
 import { fileUri } from './file-uri.js';
@@ -9,6 +10,7 @@ import type { ColumnSummary } from './parquet-write.js';
 import type { RangeOf } from './predicate.js';
 import type { HudiField, HudiStruct } from './schema.js';
 import type { HudiStorage } from './storage.js';
+import type { Timeline } from './timeline.js';
 
 /** @internal An opened base file, whatever its format. */
 export interface StoredRows {
@@ -33,8 +35,16 @@ export interface OpenBaseOptions {
 }
 
 /** @internal */
-export async function openBaseFile(
-  storage: HudiStorage, { path, size, extension }: Pick<BaseFile, 'path' | 'size' | 'extension'>, { blobContent, signal }: OpenBaseOptions = {},
+export async function openBaseFile(timeline: Timeline, base: BaseFile, options: OpenBaseOptions = {}): Promise<StoredRows> {
+  const { storage, config } = timeline;
+  if (!isSkeleton(timeline, base)) {return openFile(storage, base, options);}
+  const [skeleton, source] = await Promise.all([openFile(storage, base, options), sourceOf(timeline, base, options.signal).then(async (file) => file && openFile(
+    file.storage, { ...file, extension: /\.(orc|lance)$/u.exec(file.path)?.[1] ?? 'parquet' }, options))]);
+  return new BootstrappedFile(skeleton, source, base.path, config.partitionFields);
+}
+
+async function openFile(
+  storage: HudiStorage, { path, size, extension }: Pick<BaseFile, 'path' | 'size' | 'extension'>, { blobContent, signal }: OpenBaseOptions,
 ): Promise<StoredRows> {
   const source = storageSource(storage, path, size, signal);
   if (extension === 'parquet') {return ParquetFile.open(source);}

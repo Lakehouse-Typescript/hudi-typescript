@@ -47,6 +47,9 @@ interface AzureTarget {
  * ```
  */
 export class AzureStorage extends CloudStorage {
+  readonly #options: AzureConnectionOptions | AzureStorageOptions;
+  readonly #containerUrl: string;
+
   /**
    * Takes an `abfs://`, `abfss://`, `wasb://` or `wasbs://` location literally, and an `https://` location as a URL,
    * with URL decoding.
@@ -59,6 +62,24 @@ export class AzureStorage extends CloudStorage {
     const target = located ? parseLocation(String(from)) : parseOptions(from);
     const { location, prefix } = target;
     super({ ...options, location, prefix, driver: azureDriver(connector(target, options)) });
+    this.#options = options;
+    this.#containerUrl = target.containerUrl;
+  }
+
+  /** Stays with the account, so that its credentials only go there. */
+  at(location: string): AzureStorage {
+    const { containerUrl, prefix } = parseLocation(location);
+    const options = this.#options;
+    const own = new URL(this.#containerUrl);
+    const other = new URL(containerUrl);
+    const parent = ({ origin, pathname }: URL): string => origin + pathname.slice(0, pathname.lastIndexOf('/'));
+    if (parent(own) !== parent(other)) {throw invalid(`${location} is not in the storage account of the table`);}
+    if (own.pathname === other.pathname) {return new AzureStorage('containerClient' in options || 'connectionString' in options ? { ...options, prefix } : { ...options, containerUrl: own, prefix });}
+    if ('containerClient' in options) {throw invalid(`${location} is not in the container of the table`);}
+    const container = other.pathname.slice(other.pathname.lastIndexOf('/') + 1);
+    if ('connectionString' in options) {return new AzureStorage({ ...options, container, prefix });}
+    other.search = own.search;
+    return new AzureStorage({ ...options, containerUrl: other, prefix });
   }
 }
 

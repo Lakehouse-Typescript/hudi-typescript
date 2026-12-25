@@ -103,7 +103,7 @@ class CommitChanges {
     let left = stats.reduce((sum, { numWrites, numInserts }) => sum + numWrites - numInserts, 0);
     for (const { base, logs } of await this.slices(this.before, work)) {
       if (!base || logs.length > 0) {return true;}
-      left -= (await openBaseFile(this.snapshot.storage, base, { signal: this.signal })).rows;
+      left -= (await openBaseFile(this.snapshot.timeline, base, { signal: this.signal })).rows;
     }
     return left !== 0;
   }

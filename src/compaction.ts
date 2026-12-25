@@ -1,4 +1,5 @@
 import { BaseFileFormat } from './base-file-write.js';
+import { sourceUris } from './bootstrap.js';
 import { parseCompactionPlan } from './commit-metadata.js';
 import type { CompactionOperation } from './commit-metadata.js';
 import { pendingClusterings } from './conflicts.js';
@@ -15,6 +16,7 @@ import { pendingPlans, runPlan, schedule, serviceContext } from './service.js';
 import type { Planning, ServiceOptions } from './service.js';
 import type { Snapshot } from './snapshot.js';
 import { encodeInstantFile } from './timeline-write.js';
+import type { Timeline } from './timeline.js';
 import type { Transaction } from './transaction.js';
 import type { WriteContext } from './write-context.js';
 
@@ -36,11 +38,12 @@ export function sliceMetrics({ base, logs }: FileSlice): Map<string, number> {
 }
 
 /** @internal The file of a requested compaction. */
-export function compactionPlan(slices: readonly FileSlice[]): Uint8Array {
+export async function compactionPlan(timeline: Timeline, slices: readonly FileSlice[], signal?: AbortSignal): Promise<Uint8Array> {
+  const sources = await sourceUris(timeline, slices, signal);
   return encodeInstantFile('compactionPlan', {
     operations: slices.map((slice) => ({
       baseInstantTime: slice.instant, deltaFilePaths: slice.logs.map(({ name }) => name), dataFilePath: slice.base?.name ?? null, fileId: slice.fileId,
-      partitionPath: slice.partition, metrics: sliceMetrics(slice), bootstrapFilePath: null,
+      partitionPath: slice.partition, metrics: sliceMetrics(slice), bootstrapFilePath: sources.get(slice.base?.path ?? '') ?? null,
     })),
     extraMetadata: new Map(), version: 2, preserveHoodieMetadata: false, missingSchedulePartitions: [],
   });
@@ -66,7 +69,7 @@ async function planCompaction({ snapshot, settings }: Planning, wanted: Iterable
     left -= metrics.get('TOTAL_IO_MB') ?? 0;
     return fits;
   });
-  return chosen.length > 0 ? compactionPlan(chosen.map(({ slice }) => slice)) : undefined;
+  return chosen.length > 0 ? compactionPlan(timeline, chosen.map(({ slice }) => slice), signal) : undefined;
 }
 
 /** @internal The files that a plan names, as they are in the table. */

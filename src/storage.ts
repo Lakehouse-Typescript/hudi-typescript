@@ -53,6 +53,11 @@ export interface HudiStorage {
   removeMany?(keys: readonly string[], signal?: AbortSignal): Promise<void>;
   /** Removes a folder and everything below it. A missing folder is not an error. */
   removeDirectory?(directory: string, signal?: AbortSignal): Promise<void>;
+  /**
+   * The same kind of storage for another folder. Tables that were bootstrapped have rows in the files they were made from,
+   * which can be anywhere.
+   */
+  at?(location: string): HudiStorage;
   /** Reads a file with its version tag, for {@link HudiStorage.replaceVersion}. Undefined for a missing file. */
   readVersioned?(key: string, signal?: AbortSignal): Promise<VersionedContents | undefined>;
   /**
@@ -63,6 +68,9 @@ export interface HudiStorage {
     key: string, contents: Uint8Array, version: string | undefined, signal?: AbortSignal,
   ): Promise<string | undefined>;
 }
+
+/** Where a table is: a folder, a `file:` URL, or a storage such as `new S3Storage(…)`. */
+export type TableLocation = string | URL | HudiStorage;
 
 /** @internal Storage whose write methods are known to be there. */
 export type WritableStorage = HudiStorage & Required<Pick<HudiStorage, 'create' | 'replace' | 'remove'>>;

@@ -40,6 +40,7 @@ export interface S3StorageOptions extends S3ConnectionOptions {
  */
 export class S3Storage extends CloudStorage {
   readonly bucket: string;
+  readonly #connection: S3ConnectionOptions;
 
   /** Takes an `s3://` or `s3a://` location literally: a folder named `city=a%2Fb` is written exactly like that. */
   constructor(location: string, options?: S3ConnectionOptions);
@@ -67,6 +68,11 @@ export class S3Storage extends CloudStorage {
       }),
     });
     this.bucket = bucket;
+    this.#connection = options;
+  }
+
+  at(location: string): S3Storage {
+    return new S3Storage(location, this.#connection);
   }
 }
 

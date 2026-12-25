@@ -271,7 +271,7 @@ export class RowFinder {
       }
     };
     // A deleted row in the base file counts: its key comes back with a change to the same file group.
-    if (slice.base && mightHold(await openBaseFile(snapshot.storage, slice.base, { signal }), wanted.keys(), wanted.size)) {
+    if (slice.base && mightHold(await openBaseFile(snapshot.timeline, slice.base, { signal }), wanted.keys(), wanted.size)) {
       for await (const keys of sliceKeys(snapshot, { ...slice, logs: [] }, merge, signal)) {take(keys);}
     }
     if (!slice.base || slice.logs.length > 0 && (this.isBucketed || await logsHave(snapshot, slice, 'numInserts', signal))) {for await (const keys of sliceKeys(snapshot, slice, merge, signal)) {take(keys);}}

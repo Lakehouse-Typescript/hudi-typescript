@@ -1,3 +1,4 @@
+import { isBootstrapped, isSkeleton } from './bootstrap.js';
 import { changedSummary, unknownSummary } from './column-range.js';
 import { columnsToIndex, columnStatsDefinition, droppedStats, fromColumnStats, indexedFields, isComparable, joinSummaries, toColumnStats } from './column-stats.js';
 import type { StatsVersion } from './column-stats.js';
@@ -202,6 +203,14 @@ export async function partitionRecords(
     for (const field of fields) {
       const own = columns.get(field.name);
       if (own && !isComparable(field, own, version)) {shrunk.add(partition); replaced.add(keyOf(partition, field.name));}
+    }
+  }
+  // Spark leaves the columns of source files out of the statistics, so older bounds cannot be trusted next to a skeleton file.
+  if (isBootstrapped(now.timeline.config)) {
+    for (const { partition, base } of await now.slices({ groups: await allGroups(now, files.keys()) })) {
+      if (!base || !isSkeleton(now.timeline, base)) {continue;}
+      shrunk.add(partition);
+      for (const { name } of fields) {replaced.add(keyOf(partition, name));}
     }
   }
   const slices = shrunk.size === 0 ? [] : (await now.slices({ groups: await allGroups(now, shrunk) })).filter(({ partition, fileId }) => !gone.has(groupKey(partition, fileId)));

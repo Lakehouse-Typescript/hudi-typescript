@@ -161,8 +161,8 @@ export class SliceReader {
   }
 
   private async summarizeBase(base: BaseFile, add: (slot: number, summary: ColumnSummary) => void): Promise<void> {
-    const { storage, signal, columns } = this.plan;
-    const file = await openBaseFile(storage, base, { signal });
+    const { timeline, signal, columns } = this.plan;
+    const file = await openBaseFile(timeline, base, { signal });
     const fields = await this.aligned(columns, file.schema, base.instant);
     const folder = new Map(this.folderColumns(base.partition, fields, file.schema));
     for (const group of file.groups) {
@@ -250,8 +250,8 @@ export class SliceReader {
   private async* readBase(
     base: BaseFile, columns: readonly HudiField[], pruning: 'rows' | 'groups' | 'none', keys?: readonly string[],
   ): AsyncGenerator<Batch & { readonly start: number }, void, undefined> {
-    const { storage, signal, condition, blobContent } = this.plan;
-    const file = await openBaseFile(storage, base, { blobContent, signal });
+    const { timeline, signal, condition, blobContent } = this.plan;
+    const file = await openBaseFile(timeline, base, { blobContent, signal });
     if (keys && !mightHold(file, keys, keys.length)) {return;}
     const fields = await this.aligned(columns, file.schema, base.instant);
     const folder = new Map(this.folderColumns(base.partition, fields, file.schema));

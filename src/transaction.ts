@@ -45,7 +45,6 @@ export function checkWritable(config: TableConfig, location: string): void {
   const format = config.get('hoodie.table.base.file.format')?.toUpperCase() ?? 'PARQUET';
   if (format !== 'PARQUET') {throw new UnsupportedHudiFeatureError(`The table at ${location} has ${format} base files. Writing needs Parquet`);}
   if (config.dropsPartitionColumns) {throw new UnsupportedHudiFeatureError(`The files of the table at ${location} leave out the partition columns. Such a table is only read`);}
-  if (config.get('hoodie.bootstrap.base.path')) {throw new UnsupportedHudiFeatureError(`The table at ${location} is a bootstrapped one, which is only read`);}
   checkIndexes(config);
 }
 

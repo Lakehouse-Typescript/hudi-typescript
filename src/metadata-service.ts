@@ -59,7 +59,7 @@ class MetadataService {
       const slices = (await mapParallel(table.partitions, 8, (partition) => (table as MetadataTable).groups(partition))).flat().filter(({ logs }) => logs.length > 0);
       if (slices.length > 0) {
         const instant = nextInstant(this.writer.config.zone, table.timeline.latestTime);
-        await this.writer.timeline.request(instant, 'compaction', compactionPlan(slices));
+        await this.writer.timeline.request(instant, 'compaction', await compactionPlan(table.timeline, slices));
         await this.compact(table, instant, slices, true);
         table = await this.open() as MetadataTable;
       }

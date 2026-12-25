@@ -8,7 +8,8 @@ import { describeType, fieldOf, sameType } from './schema.js';
 import type { HudiStruct } from './schema.js';
 import { Settings, takeSettings } from './settings.js';
 import type { HudiSettings } from './settings.js';
-import type { HudiStorage } from './storage.js';
+import type { HudiStorage, TableLocation } from './storage.js';
+import { withSource } from './sub-storage.js';
 import { Snapshot } from './snapshot.js';
 import { checkReadable, noTable, readTableConfig } from './table-config.js';
 import type { TableState } from './table-read.js';
@@ -27,6 +28,11 @@ export interface OpenOptions<Schema extends HudiStruct = HudiStruct> extends Hud
    * which know one row of each key. It holds for tables that only get rows by `upsert`, or by `append` with `duplicates` set.
    */
   readonly uniqueKeys?: boolean;
+  /**
+   * Where the files are that the table was bootstrapped from, if they have moved since, or if the storage of the table cannot reach them.
+   * The folders below it have to be the same.
+   */
+  readonly bootstrapSource?: TableLocation;
   /** False to list folders even if the table has a metadata table. */
   readonly metadataTable?: boolean;
   /** Keeps writers apart in a way of your own. By default a lock file in the table does. */
@@ -46,10 +52,17 @@ export function checkRowSchema(table: HudiStruct, expected: HudiStruct): void {
   }
 }
 
-/** @internal */
+function onlyStorage(location: TableLocation): HudiStorage {
+  if (typeof location === 'string' || location instanceof URL) {throw invalid(`A storage is needed for ${String(location)}`);}
+  return location;
+}
+
+/** @internal `storageOf` makes a storage of a path, where there is a file system. */
 export async function openState(
-  storage: HudiStorage, { schema, asOf, merge, metadataTable, uniqueKeys, lock, signal, ...settings }: OpenOptions = {},
+  location: HudiStorage, { schema, asOf, merge, bootstrapSource, metadataTable, uniqueKeys, lock, signal, ...settings }: OpenOptions = {},
+  storageOf: (location: TableLocation) => HudiStorage = onlyStorage,
 ): Promise<TableState> {
+  const storage = bootstrapSource === undefined ? location : withSource(location, storageOf(bootstrapSource));
   const config = await readTableConfig(storage, signal);
   if (!config) {throw noTable(storage.location);}
   checkReadable(config, storage.location);

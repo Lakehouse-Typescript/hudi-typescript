@@ -33,6 +33,7 @@ export interface GcsStorageOptions extends GcsConnectionOptions {
  */
 export class GcsStorage extends CloudStorage {
   readonly bucket: string;
+  readonly #connection: GcsConnectionOptions;
 
   /** Takes a `gs://` location literally, without URL decoding. */
   constructor(location: string, options?: GcsConnectionOptions);
@@ -45,6 +46,11 @@ export class GcsStorage extends CloudStorage {
     if (!bucket) {throw invalid('Google Cloud Storage needs a bucket name');}
     super({ ...options, location: locationOf(`gs://${bucket}`, prefix), prefix, driver: gcsDriver(bucket, options) });
     this.bucket = bucket;
+    this.#connection = options;
+  }
+
+  at(location: string): GcsStorage {
+    return new GcsStorage(location, this.#connection);
   }
 }
 

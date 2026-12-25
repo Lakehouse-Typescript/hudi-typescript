@@ -29,6 +29,10 @@ export class FileStorage implements HudiStorage {
     this.#syncWrites = options.syncWrites ?? true;
   }
 
+  at(location: string): FileStorage {
+    return new FileStorage(location, { syncWrites: this.#syncWrites });
+  }
+
   #path(key: string): string {
     return key === '' ? this.location : resolve(this.location, checkKey(key));
   }

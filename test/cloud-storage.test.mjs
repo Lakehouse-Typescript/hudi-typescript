@@ -103,6 +103,33 @@ readingContract('HttpStorage', openHttp({}));
 readingContract('HttpStorage without range requests', openHttp({ ranges: false }));
 readingContract('HttpStorage without HEAD', openHttp({ head: false }));
 
+describe('a neighbouring location', () => {
+  for (const [name, create] of Object.entries(clouds)) {
+    if (name.startsWith('R2Binding')) {continue;}
+    test(`opens with the connection of ${name}`, async (t) => {
+      const { fake, storage } = await create();
+      t.after(() => fake.close?.());
+      await storage.replace('a/b', bytes('1'));
+      const { location } = storage;
+      const folder = storage.at(`${location.replace(/\/$/u, '')}/a`);
+      assert.equal(text(await folder.read('b')), '1');
+    });
+  }
+
+  test('of a folder', async (t) => {
+    const folder = await mkdtemp(join(tmpdir(), 'hudi-storage-'));
+    t.after(() => rm(folder, { recursive: true, force: true }));
+    await writeFile(join(folder, 'file'), 'x');
+    assert.equal(text(await new FileStorage('/').at(folder).read('file')), 'x');
+  });
+
+  test('of another Azure account gets no credentials', () => {
+    const storage = new AzureStorage('https://one.blob.core.windows.net/lake/trips?sig=secret');
+    assert.throws(() => storage.at('https://two.blob.core.windows.net/lake/source'), /not in the storage account/u);
+    assert.match(storage.at('abfss://other@one.dfs.core.windows.net/source').location, /one.*other.*source|other@one.*source/u);
+  });
+});
+
 const busy = { status: 503 };
 const broken = { status: 500 };
 const lost = { lost: true };

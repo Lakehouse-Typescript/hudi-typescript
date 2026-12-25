@@ -33,6 +33,7 @@ export interface R2StorageOptions extends R2ConnectionOptions {
  */
 export class R2Storage extends CloudStorage {
   readonly bucket: string;
+  readonly #connection: R2ConnectionOptions;
 
   /** Takes an `s3://`, `s3a://` or `r2://` location literally, without URL decoding. */
   constructor(location: string, options: R2ConnectionOptions);
@@ -51,6 +52,11 @@ export class R2Storage extends CloudStorage {
       driver: s3Driver({ bucket, connect: s3Connection(client, client ? () => ({}) : r2Config(options)) }),
     });
     this.bucket = bucket;
+    this.#connection = options;
+  }
+
+  at(location: string): R2Storage {
+    return new R2Storage(location, this.#connection);
   }
 }
 

@@ -3,10 +3,18 @@ import type { ByteRange, HudiStorage } from './storage.js';
 
 /** @internal A folder of a storage as a storage of its own, such as the metadata table inside a table. */
 export function subStorage(storage: HudiStorage, folder: string): HudiStorage {
-  const key = (name: string): string => joinKey(folder, name);
+  return relay(storage, `${storage.location.replace(/\/$/u, '')}/${folder}`, (name) => joinKey(folder, name));
+}
+
+/** @internal The storage of a table whose source files have moved since it was bootstrapped from them. */
+export function withSource(storage: HudiStorage, source: HudiStorage): HudiStorage {
+  return { ...relay(storage, storage.location, (name) => name), at: () => source };
+}
+
+function relay(storage: HudiStorage, location: string, key: (name: string) => string): HudiStorage {
   const { create, replace, remove, removeMany, removeDirectory, readVersioned, replaceVersion } = storage;
   return {
-    location: `${storage.location.replace(/\/$/u, '')}/${folder}`,
+    location,
     list: (directory, signal) => storage.list(key(directory), signal),
     read: (name, range?: ByteRange, signal?: AbortSignal) => storage.read(key(name), range, signal),
     stat: (name, signal) => storage.stat(key(name), signal),

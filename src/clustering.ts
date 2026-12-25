@@ -1,4 +1,5 @@
 import { BaseFileFormat } from './base-file-write.js';
+import { sourceUris } from './bootstrap.js';
 import { BucketIndex } from './bucket-index.js';
 import { statsRange } from './column-range.js';
 import type { CompactionOperation } from './commit-metadata.js';
@@ -128,6 +129,7 @@ async function planClustering({ snapshot, settings }: Planning, wanted: Iterable
   // One file alone gains nothing from being written again in the same order.
   const chosen = groups.filter((slices) => columns.length > 0 || slices.length > 1 || (slices[0]?.logs.length ?? 0) > 0).slice(0, most);
   if (chosen.length === 0) {return undefined;}
+  const sources = await sourceUris(snapshot.timeline, chosen.flat(), signal);
   const params = new Map([[setting.target, String(target)], ...(columns.length > 0 ? [[setting.sortColumns, columns.join(',')], [setting.layout, layoutOf(settings.get(setting.layout))]] as const : [])]);
   return encodeInstantFile('requestedReplace', {
     operationType: 'CLUSTER', extraMetadata: new Map(), version: 1,
@@ -135,7 +137,7 @@ async function planClustering({ snapshot, settings }: Planning, wanted: Iterable
       inputGroups: chosen.map((slices) => ({
         slices: slices.map(({ partition, fileId, base, logs }) => ({
           dataFilePath: base ? fileUri(snapshot.storage, base.path) : '', deltaFilePaths: logs.map(({ path }) => fileUri(snapshot.storage, path)), fileId,
-          partitionPath: partition, bootstrapFilePath: '', version: 1,
+          partitionPath: partition, bootstrapFilePath: sources.get(base?.path ?? '') ?? '', version: 1,
         })),
         metrics: slices.map(sliceMetrics).reduce((sum, metrics) => new Map(Array.from(sum, ([key, value]) => [key, value + (metrics.get(key) ?? 0)]))),
         numOutputFileGroups: Math.max(1, Math.ceil(slices.reduce((sum, slice) => sum + sizeOf(slice), 0) / target)), extraMetadata: new Map(), version: 1,
