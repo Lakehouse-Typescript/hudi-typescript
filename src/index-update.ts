@@ -9,6 +9,7 @@ import { corrupt, UnsupportedHudiFeatureError } from './errors.js';
 import { parseDataFile } from './file-names.js';
 import type { BaseFile, LogFile } from './file-names.js';
 import { filesOf, groupKey } from './file-view.js';
+import { splitsRecordIndex } from './index-definitions.js';
 import type { IndexDefinitions } from './index-definitions.js';
 import type { ColumnStats, MetadataRecord } from './metadata-record.js';
 import { bloomFilterKey, columnStatsKey, instantMillis, MetadataKind, partitionName, partitionStatsKey } from './metadata-record.js';
@@ -80,11 +81,6 @@ export interface IndexUpdate {
   /** What such a column was when the writer began, if others changed columns since. Undefined for one that is new. */
   readonly sourceOf: (field: HudiField) => HudiField | undefined;
   readonly definitions: IndexDefinitions;
-}
-
-/** @internal Whether a record index has file groups for each partition, which tells keys apart only within one. */
-export async function splitsRecordIndex(definitions: IndexDefinitions, metadata: MetadataTable): Promise<boolean> {
-  return definitions.get(MetadataPartition.recordIndex)?.options.isPartitioned === 'true' || metadata.indexesRecordsByPartition();
 }
 
 /** @internal The rows that a commit adds to the metadata table. */

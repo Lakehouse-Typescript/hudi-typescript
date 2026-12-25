@@ -1,4 +1,6 @@
 import { corrupt, UnsupportedHudiFeatureError } from './errors.js';
+import { MetadataPartition } from './metadata-table.js';
+import type { MetadataTable } from './metadata-table.js';
 import { readIfExists } from './storage.js';
 import type { HudiStorage, WritableStorage } from './storage.js';
 import type { TableConfig } from './table-config.js';
@@ -83,4 +85,9 @@ function definitionsPath(config: TableConfig): string {
   const start = path.indexOf('.hoodie/');
   // Older writers stored the full address.
   return start > 0 ? path.slice(start) : path;
+}
+
+/** @internal Whether a record index has file groups for each partition, which tells keys apart only within one. */
+export async function splitsRecordIndex(definitions: IndexDefinitions, metadata: MetadataTable): Promise<boolean> {
+  return definitions.get(MetadataPartition.recordIndex)?.options.isPartitioned === 'true' || metadata.indexesRecordsByPartition();
 }

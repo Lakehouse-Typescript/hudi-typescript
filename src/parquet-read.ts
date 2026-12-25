@@ -1,4 +1,3 @@
-import { Buffer } from 'node:buffer';
 import { parquetFooter, parquetReadChunks, parquetReadLayout, parquetSchema, variantShredded } from 'parquet-typescript/internal';
 import type { parquetTypes } from 'parquet-typescript/internal';
 import { boundConverter } from './column-range.js';
@@ -341,20 +340,21 @@ export class ParquetFile {
   }
 
   static async open(source: ByteSource): Promise<ParquetFile> {
-    const footer = await parquetFooter.readParquetFooter({
-      size: source.size,
-      async read(offset: number, length: number) {
-        const bytes = await source.read(offset, offset + length);
-        return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-      },
-    }, undefined, footerBytes, true, true, 1 << 30);
-    const metadata = parquetFooter.parseParquetFooter(
-      footer.start >= footer.suffixOffset
-        ? footer.suffix.subarray(footer.start - footer.suffixOffset, -8)
-        : await source.read(footer.start, source.size - 8),
-      false, 1 << 30,
-    ).metadata;
-    return new ParquetFile(source, metadata, footer.start);
+    const { size } = source;
+    if (size < 12) {throw corrupt('A Parquet file is cut off');}
+    let start = Math.max(0, size - footerBytes);
+    let tail = await source.read(start, size);
+    const magic = decodeUtf8(tail, tail.length - 4);
+    if (magic === 'PARE') {throw new UnsupportedHudiFeatureError('Encrypted Parquet files are not supported');}
+    const length = new DataView(tail.buffer, tail.byteOffset + tail.length - 8, 4).getUint32(0, true);
+    if (magic !== 'PAR1' || length === 0 || length > size - 12) {throw corrupt('A Parquet file has no valid footer');}
+    const footerStart = size - 8 - length;
+    if (footerStart < start) {
+      start = footerStart;
+      tail = await source.read(start, size);
+    }
+    const { metadata } = parquetFooter.parseParquetFooter(tail.subarray(footerStart - start, -8), false, 1 << 30);
+    return new ParquetFile(source, metadata, footerStart);
   }
 
   /** A value of the footer's key-value metadata. */

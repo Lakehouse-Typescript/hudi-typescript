@@ -1,7 +1,5 @@
-import { Buffer as NodeBuffer } from 'node:buffer';
-
 // Buffer is much faster than TextDecoder for short strings, and absent in browsers.
-const HasBuffer = typeof NodeBuffer === 'function' ? NodeBuffer : undefined;
+const { Buffer: HasBuffer } = globalThis as { Buffer?: typeof Buffer };
 const decoder = new TextDecoder('utf-8', { ignoreBOM: true });
 const encoder = new TextEncoder();
 const asciiLimit = 24;
