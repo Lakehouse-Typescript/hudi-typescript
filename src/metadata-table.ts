@@ -1,0 +1,387 @@
+import { compareUtf8 } from './bytes.js';
+import { instantDetails, requestedDetails } from './commit-metadata.js';
+import { corrupt } from './errors.js';
+import { parseDataFile } from './file-names.js';
+import type { BaseFile, LogFile } from './file-names.js';
+import { fileGroups, listDataFiles, pendingCompactions, visibleSlices } from './file-view.js';
+import type { FileSlice } from './file-view.js';
+import { shardOf } from './hash.js';
+import { HFILE_SCHEMA_KEY, openHFile, readHFileBytes } from './hfile.js';
+import type { HFileReader } from './hfile.js';
+import type { StoredInstant } from './instant.js';
+import { decodeDeletes, Header } from './log-format.js';
+import { scanLogs } from './log-scan.js';
+import {
+  ALL_PARTITIONS_KEY, bloomFilterKey, columnStatsKey, metadataDecoder, metadataSchemaText, partitionName, partitionStatsKey,
+  secondaryPrefix, splitSecondaryKey,
+} from './metadata-record.js';
+import type { ColumnStats, FileInfo, MetadataRecord, RecordLocation, StatValue, StoredBloomFilter } from './metadata-record.js';
+import { mapParallel } from './parallel.js';
+import { storageSource } from './parquet-read.js';
+import { subStorage } from './sub-storage.js';
+import { readTableConfig } from './table-config.js';
+import { decodeUtf8, isRecord } from './text.js';
+import { loadTimeline } from './timeline.js';
+import type { Timeline } from './timeline.js';
+import { decodeUnscaled } from './values.js';
+
+/** @internal */
+export const METADATA_FOLDER = '.hoodie/metadata';
+/** Commits that build a metadata table start with it. */
+const firstInstants = '00000000000000';
+const endOfTime = '99999999999999999';
+
+/** @internal Partitions of a metadata table. Those of secondary and expression indexes have the index name behind a prefix. */
+export const MetadataPartition = {
+  files: 'files', columnStats: 'column_stats', partitionStats: 'partition_stats', bloomFilters: 'bloom_filters',
+  recordIndex: 'record_index', secondaryIndex: 'secondary_index_', expressionIndex: 'expr_index_',
+} as const;
+
+function compareSigned(left: Uint8Array, right: Uint8Array): number {
+  const length = Math.min(left.length, right.length);
+  for (let index = 0; index < length; index++) {
+    const order = ((left[index] as number) << 24) - ((right[index] as number) << 24);
+    if (order !== 0) {return order;}
+  }
+  return left.length - right.length;
+}
+
+/** Java's position of decimals in `ValueType`. */
+const decimalOrdinal = 10;
+
+/** Orders two wrapped values the way Java orders what they stand for. Undefined where their types differ. */
+function compareStats(left: StatValue, right: StatValue, stats: ColumnStats): number | undefined {
+  if (left.type !== right.type) {return undefined;}
+  const [a, b] = [left.value, right.value];
+  if (a instanceof Uint8Array && b instanceof Uint8Array) {
+    if (left.type !== 'decimal' && stats.valueType?.ordinal !== decimalOrdinal) {return compareSigned(a, b);}
+    const [x, y] = [decodeUnscaled(a), decodeUnscaled(b)];
+    return x < y ? -1 : x > y ? 1 : 0;
+  }
+  if (typeof a === 'object' || typeof b === 'object') {return undefined;}
+  return (a as number) < (b as number) ? -1 : (a as number) > (b as number) ? 1 : 0;
+}
+
+function pick(left: StatValue | null, right: StatValue | null, stats: ColumnStats, sign: 1 | -1): StatValue | null {
+  if (!left) {return right;}
+  if (!right) {return left;}
+  const order = compareStats(left, right, stats);
+  // Both bounds go when they cannot be compared, and readers take that as unknown.
+  return order === undefined ? null : order * sign <= 0 ? left : right;
+}
+
+function combineStats(older: ColumnStats, newer: ColumnStats): ColumnStats {
+  if (newer.deleted || older.deleted || newer.tight) {return newer;}
+  return {
+    ...newer,
+    min: pick(older.min, newer.min, newer, 1), max: pick(older.max, newer.max, newer, -1),
+    values: older.values + newer.values, nulls: older.nulls + newer.nulls,
+    size: older.size + newer.size, plainSize: older.plainSize + newer.plainSize,
+  };
+}
+
+function combineFiles(older: ReadonlyMap<string, FileInfo>, newer: ReadonlyMap<string, FileInfo>): ReadonlyMap<string, FileInfo> {
+  const files = new Map(older);
+  for (const [name, info] of newer) {
+    const known = files.get(name);
+    if (!known) {files.set(name, info);} else if (info.deleted) {files.delete(name);} else {
+      files.set(name, { size: known.deleted ? info.size : Math.max(known.size, info.size), deleted: false });
+    }
+  }
+  return files;
+}
+
+/** @internal Applies a newer row of a metadata table to an older one. */
+export function combineMetadata(older: MetadataRecord | undefined, newer: MetadataRecord): MetadataRecord {
+  if (!older) {return newer;}
+  if (older.files && newer.files) {return { ...newer, files: combineFiles(older.files, newer.files) };}
+  if (older.stats && newer.stats) {return { ...newer, stats: combineStats(older.stats, newer.stats) };}
+  return newer;
+}
+
+/** Undefined stands for a row that was deleted. */
+type Rows = Map<string, MetadataRecord | undefined>;
+
+/** Which rows of a file group a reader wants: all, those with a key, or those whose key has a prefix. */
+interface Wanted {
+  readonly keys?: readonly string[];
+  readonly prefixes?: readonly string[];
+}
+
+interface LogRows {
+  readonly file?: HFileReader;
+  readonly decode?: (value: Uint8Array) => MetadataRecord;
+  readonly deleted?: ReadonlySet<string>;
+}
+
+async function readRows(file: HFileReader, decode: (value: Uint8Array) => MetadataRecord, { keys, prefixes }: Wanted): Promise<[string, MetadataRecord][]> {
+  if (keys) {return [...await file.lookup(keys)].map(([key, value]) => [key, decode(value)]);}
+  const rows: [string, MetadataRecord][] = [];
+  if (prefixes) {
+    for await (const { key, value } of file.lookupPrefixes(prefixes)) {rows.push([key, decode(value)]);}
+    return rows;
+  }
+  for await (const batch of file.entryBatches()) {for (const { key, value } of batch) {rows.push([key, decode(value)]);}}
+  return rows;
+}
+
+function sorted(keys: Iterable<string>): string[] {
+  return [...new Set(keys)].sort(compareUtf8);
+}
+
+/** @internal The instants that a rollback or restore undid. */
+export async function undoneInstants(timeline: Timeline, instant: StoredInstant, signal?: AbortSignal): Promise<string[]> {
+  const details = await instantDetails(timeline, instant, signal);
+  if (!isRecord(details)) {
+    const plan = await requestedDetails(timeline, instant, signal);
+    const target = isRecord(plan) && isRecord(plan.instantToRollback) ? plan.instantToRollback.commitTime : undefined;
+    return typeof target === 'string' ? [target] : [];
+  }
+  const rollbacks = instant.action === 'rollback' ? [details]
+    : (details.hoodieRestoreMetadata instanceof Map ? [...details.hoodieRestoreMetadata.values() as Iterable<unknown>]
+      : isRecord(details.hoodieRestoreMetadata) ? Object.values(details.hoodieRestoreMetadata) : []).flat() as unknown[];
+  return rollbacks.flatMap((rollback) => isRecord(rollback) && Array.isArray(rollback.commitsRollback) ? rollback.commitsRollback.map(String) : []);
+}
+
+/**
+ * @internal The table inside a table that lists its files and holds its indexes. Its rows are as new as the table's
+ * timeline it was opened with.
+ */
+export class MetadataTable {
+  private readonly slices = new Map<string, Promise<readonly FileSlice[]>>();
+  private readonly bases = new Map<string, Promise<HFileReader>>();
+  private readonly logs = new Map<FileSlice, Promise<readonly LogRows[]>>();
+  private allPartitions: Promise<readonly string[]> | undefined;
+
+  private constructor(
+    readonly timeline: Timeline, readonly partitions: readonly string[], private readonly within: (instant: string) => boolean,
+    private readonly signal?: AbortSignal,
+  ) {}
+
+  /** Undefined for a table without one. */
+  static async open(data: Timeline, signal?: AbortSignal): Promise<MetadataTable | undefined> {
+    const partitions = data.config.metadataPartitions;
+    if (!partitions.includes(MetadataPartition.files)) {return undefined;}
+    const storage = subStorage(data.storage, METADATA_FOLDER);
+    const config = await readTableConfig(storage, signal);
+    if (!config) {return undefined;}
+    const timeline = await loadTimeline(storage, config, signal);
+    return new MetadataTable(timeline, partitions, await validInstants(data, timeline, signal), signal);
+  }
+
+  has(partition: string): boolean {
+    return this.partitions.includes(partition);
+  }
+
+  /** The file groups of a partition, in the order in which keys are spread over them. */
+  groups(partition: string): Promise<readonly FileSlice[]> {
+    let slices = this.slices.get(partition);
+    if (!slices) {
+      slices = this.loadGroups(partition);
+      slices.catch(() => {this.slices.delete(partition);});
+      this.slices.set(partition, slices);
+    }
+    return slices;
+  }
+
+  private async loadGroups(partition: string): Promise<readonly FileSlice[]> {
+    const { timeline, signal } = this;
+    const [files, compactions] = await Promise.all([
+      listDataFiles(timeline.storage, partition, signal), pendingCompactions(timeline, signal),
+    ]);
+    const slices = visibleSlices(await fileGroups(timeline, files, compactions), new Map(), compactions, { until: endOfTime });
+    return slices.sort((left, right) => left.fileId < right.fileId ? -1 : 1);
+  }
+
+  private base(slice: FileSlice): Promise<HFileReader> | undefined {
+    const { base } = slice;
+    if (!base) {return undefined;}
+    let file = this.bases.get(base.path);
+    if (!file) {
+      file = openHFile(storageSource(this.timeline.storage, base.path, base.size, this.signal));
+      file.catch(() => {this.bases.delete(base.path);});
+      this.bases.set(base.path, file);
+    }
+    return file;
+  }
+
+  private logRows(slice: FileSlice): Promise<readonly LogRows[]> {
+    let rows = this.logs.get(slice);
+    if (!rows) {
+      rows = this.loadLogs(slice);
+      rows.catch(() => {this.logs.delete(slice);});
+      this.logs.set(slice, rows);
+    }
+    return rows;
+  }
+
+  private async loadLogs(slice: FileSlice): Promise<readonly LogRows[]> {
+    const { timeline, within, signal } = this;
+    const blocks = await scanLogs(timeline.storage, slice.logs, { timeline, until: endOfTime, within, signal });
+    return mapParallel(blocks, 8, async ({ block }): Promise<LogRows> => {
+      const content = await block.content();
+      if (block.kind === 'delete') {return { deleted: new Set(decodeDeletes(content).map(({ key }) => key)) };}
+      if (block.kind !== 'hfile') {throw corrupt(`A metadata table has a log block of the kind ${block.kind}`);}
+      return { file: await readHFileBytes(content), decode: metadataDecoder(block.header.get(Header.schema) ?? metadataSchemaText) };
+    });
+  }
+
+  /** Reads one file group: its base file, then the changes in the order in which they were made. */
+  private async readGroup(slice: FileSlice, wanted: Wanted): Promise<Rows> {
+    const rows: Rows = new Map();
+    const [base, logs] = await Promise.all([this.base(slice), this.logRows(slice)]);
+    if (base) {
+      const schema = base.fileInfo.get(HFILE_SCHEMA_KEY);
+      const decode = metadataDecoder(schema ? decodeUtf8(schema) : metadataSchemaText);
+      for (const [key, row] of await readRows(base, decode, wanted)) {rows.set(key, row);}
+    }
+    for (const { file, decode, deleted } of logs) {
+      if (deleted) {
+        for (const key of rows.keys()) {if (deleted.has(key)) {rows.set(key, undefined);}}
+      } else if (file && decode) {
+        for (const [key, row] of await readRows(file, decode, wanted)) {rows.set(key, combineMetadata(rows.get(key), row));}
+      }
+    }
+    return rows;
+  }
+
+  /** Finds rows by their keys. Rows that do not exist are not in the result. */
+  async lookup(partition: string, keys: Iterable<string>, shardKey: (key: string) => string = (key) => key): Promise<Map<string, MetadataRecord>> {
+    const groups = await this.groups(partition);
+    const byGroup = new Map<number, string[]>();
+    for (const key of keys) {
+      const shard = shardOf(shardKey(key), groups.length);
+      const list = byGroup.get(shard);
+      if (list) {list.push(key);} else {byGroup.set(shard, [key]);}
+    }
+    return this.collect([...byGroup].map(([shard, list]) => [groups[shard], { keys: sorted(list) }]));
+  }
+
+  /** Every row of a partition. */
+  async scan(partition: string): Promise<Map<string, MetadataRecord>> {
+    return this.collect((await this.groups(partition)).map((group) => [group, {}]));
+  }
+
+  private async collect(reads: readonly (readonly [FileSlice | undefined, Wanted])[]): Promise<Map<string, MetadataRecord>> {
+    const found = new Map<string, MetadataRecord>();
+    const parts = await mapParallel(reads, 16, ([group, wanted]) => group ? this.readGroup(group, wanted) : Promise.resolve<Rows>(new Map()));
+    for (const part of parts) {for (const [key, row] of part) {if (row) {found.set(key, row);}}}
+    return found;
+  }
+
+  /** The paths of all partitions of the table. */
+  partitionPaths(): Promise<readonly string[]> {
+    if (!this.allPartitions) {
+      this.allPartitions = this.lookup(MetadataPartition.files, [ALL_PARTITIONS_KEY]).then((rows) => {
+        const { files } = rows.get(ALL_PARTITIONS_KEY) ?? {};
+        return [...files ?? []].flatMap(([name, { deleted }]) => deleted ? [] : [name === '.' ? '' : name]).sort();
+      });
+      this.allPartitions.catch(() => {this.allPartitions = undefined;});
+    }
+    return this.allPartitions;
+  }
+
+  /** The data files of some partitions. */
+  async files(partitions: readonly string[]): Promise<(BaseFile | LogFile)[]> {
+    const rows = await this.lookup(MetadataPartition.files, partitions.map(partitionName));
+    const files: (BaseFile | LogFile)[] = [];
+    for (const partition of partitions) {
+      for (const [name, { size, deleted }] of rows.get(partitionName(partition))?.files ?? []) {
+        const file = deleted ? undefined : parseDataFile(partition, name, size);
+        if (file) {files.push(file);}
+      }
+    }
+    return files;
+  }
+
+  /** Statistics of columns, by file path and column. Files without statistics are not in the result. */
+  async columnStats(
+    files: readonly { readonly partition: string; readonly name: string }[], columns: readonly string[], index: string = MetadataPartition.columnStats,
+  ): Promise<ReadonlyMap<string, ReadonlyMap<string, ColumnStats>>> {
+    const wanted = new Map<string, readonly [string, string]>();
+    for (const { partition, name } of files) {
+      for (const column of columns) {wanted.set(columnStatsKey(partition, name, column), [`${partition}/${name}`, column]);}
+    }
+    const found = new Map<string, Map<string, ColumnStats>>();
+    for (const [key, { stats }] of await this.lookup(index, wanted.keys())) {
+      const [file, column] = wanted.get(key) as readonly [string, string];
+      if (!stats || stats.deleted) {continue;}
+      const known = found.get(file);
+      if (known) {known.set(column, stats);} else {found.set(file, new Map([[column, stats]]));}
+    }
+    return found;
+  }
+
+  /** Statistics of columns over whole partitions, by partition and column. */
+  async partitionStats(partitions: readonly string[], columns: readonly string[]): Promise<ReadonlyMap<string, ReadonlyMap<string, ColumnStats>>> {
+    const wanted = new Map<string, readonly [string, string]>();
+    for (const partition of partitions) {for (const column of columns) {wanted.set(partitionStatsKey(partition, column), [partition, column]);}}
+    const found = new Map<string, Map<string, ColumnStats>>();
+    for (const [key, { stats }] of await this.lookup(MetadataPartition.partitionStats, wanted.keys())) {
+      const [partition, column] = wanted.get(key) as readonly [string, string];
+      if (!stats || stats.deleted) {continue;}
+      const known = found.get(partition);
+      if (known) {known.set(column, stats);} else {found.set(partition, new Map([[column, stats]]));}
+    }
+    return found;
+  }
+
+  /** Bloom filters of base files, by file path. */
+  async bloomFilters(files: readonly { readonly partition: string; readonly name: string }[]): Promise<ReadonlyMap<string, StoredBloomFilter>> {
+    const wanted = new Map(files.map(({ partition, name }) => [bloomFilterKey(partition, name), `${partition}/${name}`]));
+    const found = new Map<string, StoredBloomFilter>();
+    for (const [key, { bloomFilter }] of await this.lookup(MetadataPartition.bloomFilters, wanted.keys())) {
+      if (bloomFilter && !bloomFilter.deleted) {found.set(wanted.get(key) as string, bloomFilter);}
+    }
+    return found;
+  }
+
+  /** Whether each partition of the table has record index file groups of its own. */
+  async indexesRecordsByPartition(): Promise<boolean> {
+    const [first] = await this.groups(MetadataPartition.recordIndex);
+    return first !== undefined && first.fileId.split('-').length === 5;
+  }
+
+  /** Finds rows by record key. Keys that no row has are not in the result. */
+  async recordLocations(keys: Iterable<string>): Promise<ReadonlyMap<string, RecordLocation>> {
+    const found = new Map<string, RecordLocation>();
+    for (const [key, { location }] of await this.lookup(MetadataPartition.recordIndex, keys)) {if (location) {found.set(key, location);}}
+    return found;
+  }
+
+  /** The keys of the rows that have one of the values in a column with a secondary index. */
+  async secondaryLookup(index: string, values: readonly (string | null)[], spreadByValue: boolean): Promise<Set<string>> {
+    const groups = await this.groups(index);
+    const reads = new Map<number, string[]>();
+    for (const prefix of sorted(values.map(secondaryPrefix))) {
+      for (const shard of spreadByValue ? [shardOf(prefix, groups.length)] : groups.keys()) {
+        const list = reads.get(shard);
+        if (list) {list.push(prefix);} else {reads.set(shard, [prefix]);}
+      }
+    }
+    const rows = await this.collect([...reads].map(([shard, prefixes]) => [groups[shard], { prefixes }]));
+    const keys = new Set<string>();
+    for (const [key, { secondary }] of rows) {if (!secondary?.deleted) {keys.add(splitSecondaryKey(key).recordKey);}}
+    return keys;
+  }
+}
+
+/** Writers finish a metadata commit before the commit it describes, so some of its log blocks may not count yet. */
+async function validInstants(data: Timeline, metadata: Timeline, signal?: AbortSignal): Promise<(instant: string) => boolean> {
+  const pending = new Set<string>();
+  const valid = new Set<string>();
+  for (const { time, state } of data.instants) {(state === 'completed' ? valid : pending).add(time);}
+  let compacted = '';
+  for (const { time, action, state } of metadata.instants) {
+    if (state !== 'completed') {continue;}
+    if (action === 'deltacommit' ? time.startsWith(firstInstants) || !pending.has(time) : action === 'rollback' || action === 'restore') {valid.add(time);}
+    if (action === 'commit' && time > compacted) {compacted = time;}
+  }
+  const undone = data.instants.filter(({ time, action, state }) =>
+    state === 'completed' && time > compacted && (action === 'rollback' || action === 'restore'));
+  for (const instants of await mapParallel(undone, 8, (instant) => undoneInstants(data, instant, signal))) {
+    for (const time of instants) {valid.add(time);}
+  }
+  const first = metadata.instants[0]?.time ?? '';
+  return (instant) => valid.has(instant) || instant < first && !pending.has(instant);
+}

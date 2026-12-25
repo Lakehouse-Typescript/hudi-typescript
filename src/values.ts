@@ -303,3 +303,21 @@ export function decimalLimit(precision: number): bigint {
 export function storedDecimalSize(type: { readonly precision: number; readonly size?: number }): number {
   return type.size ?? decimalWidth(type.precision);
 }
+
+/** @internal Whether two internal values are equal, null included. */
+export function sameValue(left: unknown, right: unknown): boolean {
+  if (Object.is(left, right) || left === right) {return true;}
+  if (left === null || left === undefined) {return right === null || right === undefined;}
+  if (typeof left !== 'object' || typeof right !== 'object' || right === null) {return false;}
+  if (left instanceof Uint8Array || Array.isArray(left)) {
+    const [items, others] = [left as ArrayLike<unknown>, right as ArrayLike<unknown>];
+    if (items.length !== others.length) {return false;}
+    for (let index = 0; index < items.length; index++) {if (!sameValue(items[index], others[index])) {return false;}}
+    return true;
+  }
+  if (left instanceof Map) {
+    return right instanceof Map && left.size === right.size && [...left].every(([key, value]) => right.has(key) && sameValue(value, right.get(key)));
+  }
+  const entries = Object.entries(left);
+  return entries.length === Object.keys(right).length && entries.every(([key, value]) => sameValue(value, (right as Record<string, unknown>)[key]));
+}

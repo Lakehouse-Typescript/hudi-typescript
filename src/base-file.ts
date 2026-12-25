@@ -1,0 +1,43 @@
+import { UnsupportedHudiFeatureError } from './errors.js';
+import type { BaseFile } from './file-names.js';
+import { LanceFile } from './lance-file.js';
+import { ParquetFile, storageSource } from './parquet-read.js';
+import type { ColumnVector, RowGroupInfo } from './parquet-read.js';
+import type { RangeOf } from './predicate.js';
+import type { HudiField, HudiStruct } from './schema.js';
+import type { HudiStorage } from './storage.js';
+
+/** @internal An opened base file, whatever its format. */
+export interface StoredRows {
+  /** What the file holds, taken from the file itself. */
+  readonly schema: HudiStruct;
+  readonly rows: number;
+  readonly groups: readonly RowGroupInfo[];
+  /** A text from the file's own metadata. */
+  property(key: string): string | undefined;
+  /** What is known about the columns of a row group, by their names in the file. */
+  ranges(group: RowGroupInfo): RangeOf;
+  readGroup(group: RowGroupInfo, wanted: readonly HudiField[], signal?: AbortSignal): Promise<ColumnVector[]>;
+}
+
+/** @internal */
+export interface OpenBaseOptions {
+  /** Reads the bytes of blobs that are stored in the file. Without it they come back as references into the file. */
+  readonly blobContent?: boolean | undefined;
+  readonly signal?: AbortSignal | undefined;
+}
+
+/** @internal The full address of a file of the table. */
+export function fileUri({ location }: HudiStorage, path: string): string {
+  return `${location.startsWith('/') ? 'file:' : ''}${location.replace(/\/$/, '')}/${path}`;
+}
+
+/** @internal */
+export async function openBaseFile(
+  storage: HudiStorage, { path, size, extension }: Pick<BaseFile, 'path' | 'size' | 'extension'>, { blobContent, signal }: OpenBaseOptions = {},
+): Promise<StoredRows> {
+  const source = storageSource(storage, path, size, signal);
+  if (extension === 'parquet') {return ParquetFile.open(source);}
+  if (extension === 'lance') {return LanceFile.open(source, blobContent ? undefined : fileUri(storage, path));}
+  throw new UnsupportedHudiFeatureError(`Base files in the ${extension} format cannot be read: ${path}`);
+}

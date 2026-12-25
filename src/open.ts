@@ -1,0 +1,50 @@
+import { invalid } from './errors.js';
+import { toInstantTime } from './instant.js';
+import type { TimeInput } from './read-options.js';
+import type { RowMerge } from './scan.js';
+import type { HudiRow, Row } from './schema-builder.js';
+import { describeType, fieldOf, sameType } from './schema.js';
+import type { HudiStruct } from './schema.js';
+import type { HudiStorage } from './storage.js';
+import { Snapshot } from './snapshot.js';
+import { checkReadable, noTable, readTableConfig } from './table-config.js';
+import type { TableState } from './table-read.js';
+import { loadTimeline } from './timeline.js';
+
+export interface OpenOptions<Schema extends HudiStruct = HudiStruct> {
+  /** Types the rows, and is checked against the table: every column has to be there with its type. */
+  readonly schema?: Schema;
+  /** Opens the table as it was at this time. */
+  readonly asOf?: TimeInput;
+  /** Merges rows with the same key in tables that ask for a merge function of their own. */
+  readonly merge?: RowMerge<HudiRow<Schema> & Row>;
+  /** False to list folders even if the table has a metadata table. */
+  readonly metadataTable?: boolean;
+  readonly signal?: AbortSignal;
+}
+
+/** @internal Checks that rows of a table have the type that a schema gives them. */
+export function checkRowSchema(table: HudiStruct, expected: HudiStruct): void {
+  for (const { name, type, nullable } of expected.fields) {
+    const field = fieldOf(table, name);
+    if (!field) {throw invalid(`The table has no column ${JSON.stringify(name)}`);}
+    if (!sameType(field.type, type)) {
+      throw invalid(`Column ${name} is ${describeType(field.type)} in the table and ${describeType(type)} in the schema`);
+    }
+    if (field.nullable && !nullable) {throw invalid(`Column ${name} can be null in the table and not in the schema`);}
+  }
+}
+
+/** @internal */
+export async function openState(
+  storage: HudiStorage, { schema, asOf, merge, metadataTable, signal }: OpenOptions = {},
+): Promise<TableState> {
+  const config = await readTableConfig(storage, signal);
+  if (!config) {throw noTable(storage.location);}
+  checkReadable(config, storage.location);
+  const timeline = await loadTimeline(storage, config, signal);
+  const latest = await Snapshot.at(timeline, { metadata: metadataTable, signal });
+  const snapshot = asOf === undefined ? latest : await latest.before(toInstantTime(asOf, config.zone), signal);
+  if (schema) {checkRowSchema(snapshot.schema, schema);}
+  return { snapshot, merge: merge as RowMerge | undefined };
+}

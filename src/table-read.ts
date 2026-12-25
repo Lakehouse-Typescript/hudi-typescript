@@ -1,0 +1,185 @@
+import { readChanges } from './changes.js';
+import type { ChangeOptions, RowChange } from './changes.js';
+import { invalid } from './errors.js';
+import { readHistory } from './history.js';
+import type { HistoryOptions, HudiCommit } from './history.js';
+import { toInstantTime } from './instant.js';
+import type { ColumnarBatch, ColumnarScanOptions, ReadColumnName, ReadOptions, SelectedRow, TimeInput } from './read-options.js';
+import { rowBuilder, valueReader } from './row-values.js';
+import { planScan, scanBatches } from './scan.js';
+import type { RowMerge } from './scan.js';
+import type { Row } from './schema-builder.js';
+import type { HudiField, HudiStruct } from './schema.js';
+import { Snapshot } from './snapshot.js';
+import type { HudiTableType, TableConfig } from './table-config.js';
+import { same } from './values.js';
+import type { Convert } from './values.js';
+
+const defaultBatch = 1 << 16;
+
+/** @internal What a table object is made of. */
+export interface TableState {
+  readonly snapshot: Snapshot;
+  readonly merge: RowMerge | undefined;
+}
+
+type Names<RowType extends object> = readonly ReadColumnName<RowType>[];
+
+/** A table at one point of its timeline. It keeps returning the same rows while others write to the table. */
+export class HudiTableReader<RowType extends object = Row> {
+  /** @internal */
+  constructor(/** @internal */ protected readonly _state: TableState) {}
+
+  /** @internal */
+  protected get _config(): TableConfig {return this._state.snapshot.config;}
+
+  get location(): string {return this._state.snapshot.storage.location;}
+
+  get name(): string {return this._config.name;}
+
+  get type(): HudiTableType {return this._config.type;}
+
+  /** The version of the table format. */
+  get tableVersion(): number {return this._config.version;}
+
+  get schema(): HudiStruct {return this._state.snapshot.schema;}
+
+  /** The last commit that this object sees. Undefined for a table without commits. */
+  get instant(): string | undefined {return this._state.snapshot.instant;}
+
+  get recordKey(): readonly string[] {return this._config.recordKeyFields;}
+
+  get partitionBy(): readonly string[] {return this._config.partitionFields;}
+
+  get orderingFields(): readonly string[] {return this._config.orderingFields;}
+
+  /** The settings in `hoodie.properties`. */
+  get properties(): Readonly<Record<string, string>> {return Object.fromEntries(this._config.properties);}
+
+  /** All matching rows at once. */
+  async read<const Columns extends Names<RowType> = Names<RowType>>(options: ReadOptions<RowType, Columns> = {}): Promise<SelectedRow<RowType, Columns>[]> {
+    const rows: SelectedRow<RowType, Columns>[] = [];
+    for await (const { batch, build } of this.batches(options as ReadOptions)) {
+      for (let row = 0; row < batch.rows; row++) {rows.push(build(batch.columns, row) as SelectedRow<RowType, Columns>);}
+    }
+    return rows;
+  }
+
+  /** Matching rows one by one, without holding all of them in memory. */
+  async* scan<const Columns extends Names<RowType> = Names<RowType>>(
+    options: ReadOptions<RowType, Columns> = {},
+  ): AsyncGenerator<SelectedRow<RowType, Columns>, void, undefined> {
+    for await (const { batch, build } of this.batches(options as ReadOptions)) {
+      for (let row = 0; row < batch.rows; row++) {yield build(batch.columns, row) as SelectedRow<RowType, Columns>;}
+    }
+  }
+
+  private async* batches(options: ReadOptions) {
+    const scan = await planScan(this._state.snapshot, options, this._state.merge);
+    const build = rowBuilder(scan.columns);
+    for await (const batch of scanBatches(scan)) {yield { batch, build };}
+  }
+
+  /** Matching rows in batches of one array per column. */
+  async* scanColumnar<const Columns extends Names<RowType> = Names<RowType>>(
+    { batchSize = defaultBatch, ...options }: ColumnarScanOptions<RowType, Columns> = {},
+  ): AsyncGenerator<ColumnarBatch<SelectedRow<RowType, Columns>>, void, undefined> {
+    if (!Number.isSafeInteger(batchSize) || batchSize < 1) {throw invalid('batchSize must be a whole number above 0');}
+    const scan = await planScan(this._state.snapshot, options as ReadOptions, this._state.merge);
+    const readers = scan.columns.map(({ type }) => valueReader(type));
+    for await (const { rows, columns } of scanBatches(scan)) {
+      for (let start = 0; start < rows; start += batchSize) {
+        const end = Math.min(rows, start + batchSize);
+        const vectors = scan.columns.map((_, slot) => slice(columns[slot] as ArrayLike<unknown>, start, end, readers[slot] as Convert));
+        yield columnar(scan.columns, vectors, end - start);
+      }
+    }
+  }
+
+  /** All matching rows as one array per column. */
+  async readColumnar<const Columns extends Names<RowType> = Names<RowType>>(
+    options: ReadOptions<RowType, Columns> = {},
+  ): Promise<ColumnarBatch<SelectedRow<RowType, Columns>>> {
+    const scan = await planScan(this._state.snapshot, options as ReadOptions, this._state.merge);
+    const readers = scan.columns.map(({ type }) => valueReader(type));
+    const parts: ArrayLike<unknown>[][] = scan.columns.map(() => []);
+    let rowCount = 0;
+    for await (const { rows, columns } of scanBatches(scan)) {
+      rowCount += rows;
+      for (const [slot, list] of parts.entries()) {list.push(slice(columns[slot] as ArrayLike<unknown>, 0, rows, readers[slot] as Convert));}
+    }
+    return columnar(scan.columns, parts.map((list) => join(list, rowCount)), rowCount);
+  }
+
+  /** What happened to the table up to this object's instant, newest first. */
+  history(options?: HistoryOptions): Promise<HudiCommit[]> {
+    const { timeline, until } = this._state.snapshot;
+    return readHistory(timeline, until, options);
+  }
+
+  /**
+   * What commits did to the rows: each insert, update and delete, with the row before and after. Within a commit, deletes
+   * come first, so that applying the changes in turn gives the table's rows.
+   */
+  changes<const Columns extends Names<RowType> = Names<RowType>>(
+    options: ChangeOptions<RowType, Columns> = {},
+  ): AsyncGenerator<RowChange<SelectedRow<RowType, Columns>>, void, undefined> {
+    const { snapshot, merge } = this._state;
+    return readChanges(snapshot, options as ChangeOptions, merge) as AsyncGenerator<RowChange<SelectedRow<RowType, Columns>>, void, undefined>;
+  }
+
+  /** @internal */
+  protected async _latestState(signal?: AbortSignal): Promise<TableState> {
+    const { snapshot, merge } = this._state;
+    return { snapshot: await Snapshot.load(snapshot.storage, { metadata: snapshot.usesMetadata, signal }), merge };
+  }
+
+  /** @internal The state of the same table at an earlier time. */
+  protected async _stateAt(time: TimeInput, signal?: AbortSignal): Promise<TableState> {
+    const { snapshot, merge } = this._state;
+    return { snapshot: await snapshot.before(toInstantTime(time, this._config.zone), signal), merge };
+  }
+}
+
+function columnar<RowType extends object>(fields: readonly HudiField[], vectors: readonly ArrayLike<unknown>[], rowCount: number): ColumnarBatch<RowType> {
+  const columns = Object.fromEntries(fields.map(({ name }, slot) => [name, vectors[slot]]));
+  return { columns: columns as unknown as ColumnarBatch<RowType>['columns'], rowCount };
+}
+
+interface Sliceable extends ArrayLike<unknown> {
+  slice(start: number, end: number): ArrayLike<unknown>;
+}
+
+const isTyped = (vector: ArrayLike<unknown>): vector is ArrayLike<unknown> & Sliceable => ArrayBuffer.isView(vector);
+
+/** Rows of a column in the form that users see. A new array, unless all of a typed array is asked for. */
+function slice(vector: ArrayLike<unknown>, start: number, end: number, read: Convert): ArrayLike<unknown> {
+  if (read === same && (isTyped(vector) || Array.isArray(vector))) {
+    return start === 0 && end === vector.length ? vector : (vector as Sliceable).slice(start, end);
+  }
+  const result: unknown[] = Array(end - start);
+  for (let row = start; row < end; row++) {
+    const value = vector[row];
+    result[row - start] = value === null || value === undefined ? null : read(value);
+  }
+  return result;
+}
+
+interface Joinable extends ArrayLike<unknown> {
+  set(values: ArrayLike<unknown>, offset: number): void;
+}
+
+function join(parts: readonly ArrayLike<unknown>[], length: number): ArrayLike<unknown> {
+  const [first] = parts;
+  if (parts.length <= 1 || !first) {return first ?? [];}
+  if (isTyped(first) && parts.every((part) => part.constructor === first.constructor)) {
+    const result = new (first.constructor as new (size: number) => Joinable)(length);
+    let offset = 0;
+    for (const part of parts) {result.set(part, offset); offset += part.length;}
+    return result;
+  }
+  const result: unknown[] = Array(length);
+  let offset = 0;
+  for (const part of parts) {for (let row = 0; row < part.length; row++) {result[offset++] = part[row];}}
+  return result;
+}

@@ -1,4 +1,6 @@
 import { BinaryReader, compileRecordDecoder } from './avro-binary.js';
+import { openBaseFile } from './base-file.js';
+import type { StoredRows } from './base-file.js';
 import { corrupt, UnsupportedHudiFeatureError } from './errors.js';
 import type { BaseFile } from './file-names.js';
 import type { FileSlice } from './file-view.js';
@@ -10,15 +12,17 @@ import { Merger } from './merge.js';
 import type { Change, CustomMerge } from './merge.js';
 import { columnPath, valueAt } from './ordering.js';
 import type { ColumnPath } from './ordering.js';
-import { bytesSource, constantVector, ParquetFile, storageSource } from './parquet-read.js';
-import type { ColumnVector } from './parquet-read.js';
+import { bytesSource, constantVector, ParquetFile } from './parquet-read.js';
+import type { ColumnVector, RowGroupInfo } from './parquet-read.js';
 import { partitionValues } from './partition-path.js';
+import type { Condition, RangeOf } from './predicate.js';
 import { decodePositions } from './roaring-bitmap.js';
 import { COMMIT_TIME_FIELD, fieldOf, OPERATION_FIELD, RECORD_KEY_FIELD, storedField } from './schema.js';
 import type { HudiField, HudiStruct } from './schema.js';
 import type { HudiStorage } from './storage.js';
-import type { MergeRules } from './table-config.js';
+import type { MergeRules, TableConfig } from './table-config.js';
 import type { Timeline } from './timeline.js';
+import { defaultValue } from './values.js';
 
 /** @internal Rows as one array per column. */
 export interface Batch {
@@ -35,7 +39,8 @@ export interface SlicePlan {
   /** The columns to return. */
   readonly columns: readonly HudiField[];
   readonly rules: MergeRules;
-  readonly custom?: CustomMerge | undefined;
+  /** Makes the merge function for rows with these columns. */
+  readonly custom?: ((columns: readonly HudiField[]) => CustomMerge) | undefined;
   /** Columns that make up the key of a table without meta columns. */
   readonly keyFields: readonly string[];
   readonly metaFields: boolean;
@@ -44,8 +49,12 @@ export interface SlicePlan {
   readonly until: string;
   /** Only rows written by commits for which this is true. */
   readonly within?: ((instant: string) => boolean) | undefined;
+  /** Only rows for which it holds. Its columns are among the returned ones. */
+  readonly condition?: Condition | undefined;
   /** The columns with the names they have in a file that a commit wrote. */
   readonly aligned?: ((columns: readonly HudiField[], stored: HudiStruct, instant: string) => Promise<readonly HudiField[]>) | undefined;
+  /** Reads the bytes of blobs that Lance files hold, which rows that move to another file need. */
+  readonly blobContent?: boolean | undefined;
   readonly signal?: AbortSignal | undefined;
 }
 
@@ -72,6 +81,12 @@ function keyReader(names: readonly string[], slots: readonly ColumnPath[]): KeyO
   }).join(',');
 }
 
+/** @internal Reads the keys of rows with these columns, which have to include the key columns. */
+export function rowKeys(columns: readonly HudiField[], { metaFields, recordKeyFields }: Pick<TableConfig, 'metaFields' | 'recordKeyFields'>): KeyOf {
+  const names = metaFields ? [RECORD_KEY_FIELD] : recordKeyFields;
+  return keyReader(names, names.flatMap((name) => columnPath(columns, name) ?? []));
+}
+
 function hasPositions({ header }: LogBlock, base: BaseFile | undefined): boolean {
   return base !== undefined && header.get(Header.positionsBaseInstant) === base.instant && Boolean(header.get(Header.recordPositions));
 }
@@ -83,9 +98,14 @@ export class SliceReader {
   private readonly keySlots: readonly ColumnPath[];
   private readonly keyNames: readonly string[];
   private readonly commitSlot: number;
+  private readonly matches: ((columns: readonly ColumnVector[]) => (row: number) => boolean) | undefined;
+  /** Whether a row's changes cannot make the condition hold, because it only looks at what a key stands for. */
+  private readonly testsKeys: boolean;
 
   constructor(private readonly plan: SlicePlan) {
-    const { schema, columns, rules, metaFields, keyFields, within } = plan;
+    const { schema, columns, rules, metaFields, keyFields, within, condition } = plan;
+    this.matches = condition?.tester(columns);
+    this.testsKeys = condition?.paths.every((path) => path === RECORD_KEY_FIELD || keyFields.includes(path)) ?? false;
     this.keyNames = metaFields ? [RECORD_KEY_FIELD] : keyFields;
     const required = [...columns];
     const names = [
@@ -102,31 +122,48 @@ export class SliceReader {
     this.commitSlot = required.findIndex(({ name }) => name === COMMIT_TIME_FIELD);
   }
 
+  private get outputWidth(): number {return this.plan.within ? this.required.length : this.plan.columns.length;}
+
   private async aligned(columns: readonly HudiField[], stored: HudiStruct, instant: string): Promise<readonly HudiField[]> {
     return await this.plan.aligned?.(columns, stored, instant) ?? columns;
   }
 
+  /** Yields the plan's columns, for the rows that match its condition. */
   async* read(slice: FileSlice): AsyncGenerator<Batch, void, undefined> {
+    const { matches, plan } = this;
+    const width = plan.columns.length;
+    for await (const merged of this.merged(slice)) {
+      const { rows, columns } = this.written(merged);
+      const batch = { rows, columns: columns.length === width ? columns : columns.slice(0, width) };
+      const kept = matches ? selectRows(batch, matches(batch.columns)) : batch;
+      if (kept.rows > 0) {yield kept;}
+    }
+  }
+
+  private async* merged(slice: FileSlice): AsyncGenerator<Batch, void, undefined> {
     const { plan } = this;
     if (slice.logs.length === 0) {
-      if (slice.base) {yield* this.readBase(slice.base, plan.within ? this.required : plan.columns);}
+      if (slice.base) {yield* this.readBase(slice.base, plan.within ? this.required : plan.columns, 'rows');}
       return;
     }
-    const { changes, merger, positional } = await this.changes(slice);
+    const { changes, merger, positional, complete, partial } = await this.changes(slice);
     if (slice.base) {
       const keyOf = keyReader(this.keyNames, this.keySlots);
-      for await (const batch of this.readBase(slice.base, changes.size > 0 || plan.within ? this.required : plan.columns)) {
-        yield changes.size === 0 ? { rows: batch.rows, columns: batch.columns.slice(0, plan.columns.length) }
-          : this.mergeBatch(batch, changes, merger, positional ? (_, row) => batch.start + row : keyOf);
+      // Changes to some columns lack the key columns until they meet their row in the base file.
+      const pruning = changes.size === 0 ? 'rows' : this.testsKeys && !partial ? 'groups' : 'none';
+      for await (const found of this.readBase(slice.base, changes.size > 0 || plan.within ? this.required : plan.columns, pruning)) {
+        const batch = complete ? found : { start: found.start, ...this.written(found) };
+        yield changes.size === 0 ? batch : this.mergeBatch(batch, changes, merger, positional ? (_, row) => batch.start + row : keyOf);
       }
     }
     yield* this.leftovers(changes);
   }
 
-  private async openBase(base: BaseFile): Promise<ParquetFile> {
-    if (base.extension !== 'parquet') {throw new UnsupportedHudiFeatureError(`Base files in the ${base.extension} format cannot be read: ${base.path}`);}
-    const { storage, signal } = this.plan;
-    return ParquetFile.open(storageSource(storage, base.path, base.size, signal));
+  /** The rows that the plan's commits wrote. */
+  private written(batch: Batch): Batch {
+    const { within } = this.plan;
+    const commits = batch.columns[this.commitSlot];
+    return within && commits ? selectRows(batch, (row) => within(String(commits[row]))) : batch;
   }
 
   /** The wanted columns that a file leaves to its folder, by their position. */
@@ -139,33 +176,73 @@ export class SliceReader {
     return missing.map(([slot, name]) => [slot, values.get(name) ?? null]);
   }
 
-  private async* readBase(base: BaseFile, columns: readonly HudiField[]): AsyncGenerator<Batch & { readonly start: number }, void, undefined> {
-    const { within, signal } = this.plan;
-    const file = await this.openBase(base);
+  /**
+   * With `rows`, no change will be applied to the rows, so those that do not match the condition can stay out. With
+   * `groups`, no change can make the condition hold, so row groups without a match can.
+   */
+  private async* readBase(
+    base: BaseFile, columns: readonly HudiField[], pruning: 'rows' | 'groups' | 'none',
+  ): AsyncGenerator<Batch & { readonly start: number }, void, undefined> {
+    const { storage, signal, condition, blobContent } = this.plan;
+    const file = await openBaseFile(storage, base, { blobContent, signal });
     const fields = await this.aligned(columns, file.schema, base.instant);
-    const folder = this.folderColumns(base.partition, fields, file.schema);
+    const folder = new Map(this.folderColumns(base.partition, fields, file.schema));
+    const prune = pruning === 'none' ? undefined : condition;
+    const early = pruning === 'rows' && condition ? fields.map(({ name }) => condition.columns.includes(name)) : undefined;
     for (const group of file.groups) {
-      if (group.rows === 0) {continue;}
-      const vectors = await file.readGroup(group, fields, signal);
-      for (const [slot, value] of folder) {vectors[slot] = constantVector(value, group.rows);}
-      const batch = { start: group.start, rows: group.rows, columns: vectors };
-      yield within
-        ? { start: group.start, ...selectRows(batch, (row) => within(String((vectors[this.commitSlot] as ColumnVector)[row]))) } : batch;
+      if (group.rows === 0 || prune?.match(columnRanges(file, group, fields, folder)) === 'none') {continue;}
+      const read = async (wanted: readonly HudiField[]): Promise<ColumnVector[]> => file.readGroup(group, wanted, signal);
+      const vectors = early?.includes(true) && early.includes(false) ? await this.readMatching(group.rows, fields, folder, early, read)
+        : placeConstants(await read(fields), folder, group.rows);
+      if (!vectors) {continue;}
+      yield { start: group.start, rows: group.rows, columns: vectors };
     }
   }
 
-  /** Reads the log files of a slice down to one change per key. */
-  private async changes(slice: FileSlice): Promise<{ changes: Map<string | number, Change>; merger: Merger; positional: boolean }> {
+  /** Reads the columns of the condition first, and the others only if a row matches. */
+  private async readMatching(
+    rows: number, fields: readonly HudiField[], folder: ReadonlyMap<number, unknown>, early: readonly boolean[],
+    read: (wanted: readonly HudiField[]) => Promise<ColumnVector[]>,
+  ): Promise<ColumnVector[] | undefined> {
+    const vectors: ColumnVector[] = Array(fields.length);
+    const load = async (wanted: boolean): Promise<void> => {
+      const slots = [...early.keys()].filter((slot) => early[slot] === wanted);
+      const found = await read(slots.map((slot) => fields[slot] as HudiField));
+      for (const [index, slot] of slots.entries()) {vectors[slot] = found[index] as ColumnVector;}
+      placeConstants(vectors, new Map([...folder].filter(([slot]) => early[slot] === wanted)), rows);
+    };
+    await load(true);
+    const matches = this.matches?.(vectors);
+    if (matches) {
+      let row = 0;
+      while (row < rows && !matches(row)) {row++;}
+      if (row === rows) {return undefined;}
+    }
+    await load(false);
+    return vectors;
+  }
+
+  /**
+   * Reads the log files of a slice down to one change per key. `complete` says that they need all rows of the base file,
+   * those of other commits included.
+   */
+  private async changes(
+    slice: FileSlice,
+  ): Promise<{ changes: Map<string | number, Change>; merger: Merger; positional: boolean; complete: boolean; partial: boolean }> {
     const { storage, timeline, until, within, signal, rules, custom } = this.plan;
     const { required } = this;
-    const merger = new Merger(rules, required, custom);
+    const merger = new Merger(rules, required, custom?.(required));
     const changes = new Map<string | number, Change>();
     const keyOf = keyReader(this.keyNames, this.keySlots);
     const width = required.length;
     const cells: unknown[][] = Array.from({ length: width }, () => [null]);
-    const blocks = await scanLogs(storage, slice.logs, { timeline, until, within, signal });
+    let blocks = await scanLogs(storage, slice.logs, { timeline, until, within, signal });
+    // An update of some columns is no row without the older values of the others.
+    const partial = blocks.some(({ block }) => rules.partial !== undefined || block.header.get(Header.isPartial) === 'true');
+    const complete = !within || partial;
+    if (within && complete) {blocks = await scanLogs(storage, slice.logs, { timeline, until, signal });}
     // Positions name single rows, which matters where the base file has a key more than once.
-    const positional = !within && blocks.length > 0 && blocks.every(({ block }) => hasPositions(block, slice.base));
+    const positional = complete && blocks.length > 0 && blocks.every(({ block }) => hasPositions(block, slice.base));
     for (const { block, instant } of blocks) {
       const content = await block.content();
       const positions = positional ? decodePositions(block.header.get(Header.recordPositions) ?? '') : undefined;
@@ -195,7 +272,7 @@ export class SliceReader {
         changes.set(key, merger.combine(changes.get(key), merger.row(row, present)));
       }
     }
-    return { changes, merger, positional };
+    return { changes, merger, positional, complete, partial };
   }
 
   private async blockRows(
@@ -247,7 +324,7 @@ export class SliceReader {
   private mergeBatch(batch: Batch, changes: Map<string | number, Change>, merger: Merger, keyOf: KeyOf): Batch {
     const { rows, columns } = batch;
     const width = this.required.length;
-    const wanted = this.plan.columns.length;
+    const wanted = this.outputWidth;
     const replaced = new Map<number, unknown[] | null>();
     let removed = 0;
     for (let row = 0; row < rows; row++) {
@@ -279,7 +356,7 @@ export class SliceReader {
 
   /** Rows whose keys are not in the base file. */
   private* leftovers(changes: ReadonlyMap<string | number, Change>): Generator<Batch, void, undefined> {
-    const wanted = this.plan.columns.length;
+    const wanted = this.outputWidth;
     let columns: unknown[][] = Array.from({ length: wanted }, () => []);
     let rows = 0;
     for (const { deleted, values } of changes.values()) {
@@ -293,6 +370,31 @@ export class SliceReader {
     }
     if (rows > 0) {yield { rows, columns };}
   }
+}
+
+function placeConstants(vectors: ColumnVector[], constants: ReadonlyMap<number, unknown>, rows: number): ColumnVector[] {
+  for (const [slot, value] of constants) {vectors[slot] = constantVector(value, rows);}
+  return vectors;
+}
+
+const constantRange = (value: unknown): ReturnType<RangeOf> => value === null || value === undefined
+  ? { nulls: true, values: false } : { min: value, max: value, nulls: false, values: true };
+
+/** What is known about the columns of a row group, by the names that the table has for them. */
+function columnRanges(file: StoredRows, group: RowGroupInfo, fields: readonly HudiField[], folder: ReadonlyMap<number, unknown>): RangeOf {
+  const stored = file.ranges(group);
+  return (column, type) => {
+    const slot = fields.findIndex(({ name }) => name === column);
+    const field = fields[slot];
+    if (!field) {
+      // A renamed struct can have renamed fields too.
+      const parent = fields.find(({ name }) => name === column.split('.')[0]);
+      return parent?.stored === undefined ? stored(column, type) : undefined;
+    }
+    if (folder.has(slot)) {return constantRange(folder.get(slot));}
+    const own = storedField(file.schema, field);
+    return own ? stored(own.name, type) : constantRange(defaultValue(field.default, field.type));
+  };
 }
 
 /** @internal Keeps the rows for which the test holds. */

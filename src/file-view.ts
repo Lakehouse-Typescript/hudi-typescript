@@ -2,6 +2,7 @@ import { commitMetadata, parseCompactionPlan, requestedDetails } from './commit-
 import type { CompactionOperation } from './commit-metadata.js';
 import { compareLogFiles, parseDataFile } from './file-names.js';
 import type { BaseFile, LogFile } from './file-names.js';
+import type { StoredInstant } from './instant.js';
 import { mapParallel } from './parallel.js';
 import type { HudiStorage } from './storage.js';
 import type { Timeline } from './timeline.js';
@@ -80,9 +81,11 @@ export function groupKey(partition: string, fileId: string): string {
 }
 
 /** @internal File groups that completed commits replaced, with the instant that did it. */
-export async function replacedGroups(timeline: Timeline, signal?: AbortSignal): Promise<ReadonlyMap<string, string>> {
+export async function replacedGroups(
+  timeline: Timeline, signal?: AbortSignal, among: readonly StoredInstant[] = timeline.instants,
+): Promise<ReadonlyMap<string, string>> {
   const replaced = new Map<string, string>();
-  const instants = timeline.instants.filter(({ action, state }) => state === 'completed' && (action === 'replacecommit' || action === 'clustering'));
+  const instants = among.filter(({ action, state }) => state === 'completed' && (action === 'replacecommit' || action === 'clustering'));
   const commits = await mapParallel(instants, 16, (instant) => commitMetadata(timeline, instant, signal));
   for (const [index, { time }] of instants.entries()) {
     for (const [partition, ids] of commits[index]?.replaced ?? []) {

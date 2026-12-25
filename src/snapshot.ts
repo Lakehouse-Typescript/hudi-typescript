@@ -1,0 +1,272 @@
+import { instantDetails } from './commit-metadata.js';
+import { joinRanges, statsRange } from './column-range.js';
+import { HudiError } from './errors.js';
+import { parseDataFile } from './file-names.js';
+import type { BaseFile, LogFile } from './file-names.js';
+import { fileGroups, listDataFiles, listPartitions, pendingCompactions, replacedGroups, visibleSlices } from './file-view.js';
+import type { FileGroup, FileSlice } from './file-view.js';
+import type { ColumnStats } from './metadata-record.js';
+import { MetadataPartition, MetadataTable } from './metadata-table.js';
+import { comparator } from './ordering.js';
+import { mapParallel } from './parallel.js';
+import { NULL_PARTITION, partitionTexts } from './partition-path.js';
+import type { Condition, RangeOf, ValueRange } from './predicate.js';
+import { SchemaVersions } from './schema-evolution.js';
+import { kindOf, withMetaFields } from './schema.js';
+import type { HudiStruct, HudiType } from './schema.js';
+import type { HudiStorage } from './storage.js';
+import { checkReadable, noTable, readTableConfig } from './table-config.js';
+import type { TableConfig } from './table-config.js';
+import { tableSchema } from './table-schema.js';
+import { isRecord } from './text.js';
+import { loadTimeline } from './timeline.js';
+import type { Timeline } from './timeline.js';
+import { parseDate } from './values.js';
+
+/** @internal Later than any instant. */
+export const END_OF_TIME = '99999999999999999';
+
+/** @internal */
+export interface SnapshotOptions {
+  /** The table as it was at this instant. */
+  readonly until?: string | undefined;
+  /** False to list the storage even if the table has a metadata table. */
+  readonly metadata?: boolean | undefined;
+  readonly signal?: AbortSignal | undefined;
+}
+
+/** @internal */
+export interface SliceQuery {
+  readonly condition?: Condition | undefined;
+  readonly baseOnly?: boolean | undefined;
+  /** Only these file groups, by partition. */
+  readonly groups?: FileIds | undefined;
+  readonly signal?: AbortSignal | undefined;
+}
+
+/** @internal Names of file groups, by partition. */
+export type FileIds = ReadonlyMap<string, ReadonlySet<string>>;
+
+const emptySchema: HudiStruct = { type: 'struct', fields: [] };
+
+/** @internal What a table looked like at one point of its timeline. */
+export class Snapshot {
+  private readonly groups: Map<string, Promise<readonly FileGroup[]>>;
+  private allPartitions: Promise<readonly string[]> | undefined;
+  private changes: Promise<{
+    readonly replaced: Awaited<ReturnType<typeof replacedGroups>>;
+    readonly compactions: Awaited<ReturnType<typeof pendingCompactions>>;
+  }> | undefined;
+  /** All columns that rows are stored with. */
+  readonly stored: HudiStruct;
+
+  private constructor(
+    readonly storage: HudiStorage, readonly timeline: Timeline, readonly until: string, readonly schema: HudiStruct,
+    readonly versions: SchemaVersions | undefined, readonly metadata: MetadataTable | undefined, readonly usesMetadata: boolean, later?: Snapshot,
+  ) {
+    this.groups = later?.groups ?? new Map();
+    this.allPartitions = later?.allPartitions;
+    this.changes = later?.changes;
+    this.stored = timeline.config.metaFields ? withMetaFields(schema) : schema;
+  }
+
+  static async load(storage: HudiStorage, { until, metadata = true, signal }: SnapshotOptions = {}): Promise<Snapshot> {
+    const config = await readTableConfig(storage, signal);
+    if (!config) {throw noTable(storage.location);}
+    checkReadable(config, storage.location);
+    return Snapshot.at(await loadTimeline(storage, config, signal), { until, metadata, signal });
+  }
+
+  static async at(timeline: Timeline, { until, metadata = true, signal }: SnapshotOptions = {}): Promise<Snapshot> {
+    const [schema, versions, index] = await Promise.all([
+      tableSchema(timeline, until, signal), SchemaVersions.load(timeline, until, signal),
+      metadata ? MetadataTable.open(timeline, signal) : undefined,
+    ]);
+    return new Snapshot(timeline.storage, timeline, until ?? END_OF_TIME, schema ?? emptySchema, versions, index, metadata);
+  }
+
+  /** The same table at an earlier instant, with the schema that it had then. */
+  async before(until: string, signal?: AbortSignal): Promise<Snapshot> {
+    const { storage, timeline, metadata } = this;
+    if (!timeline.commits.some(({ time }) => time <= until) && (until >= timeline.start || (await timeline.archived()).length === 0)) {
+      throw new HudiError('SNAPSHOT_UNAVAILABLE', `The table's first commit is after ${until}`);
+    }
+    const [schema, versions] = await Promise.all([tableSchema(timeline, until, signal), SchemaVersions.load(timeline, until, signal)]);
+    return new Snapshot(storage, timeline, until, schema ?? emptySchema, versions, metadata, this.usesMetadata, this);
+  }
+
+  /** The rows at an instant before, in the schema of this snapshot. */
+  rowsBefore(until: string): Snapshot {
+    const { storage, timeline, schema, versions, metadata } = this;
+    return new Snapshot(storage, timeline, until, schema, versions, metadata, this.usesMetadata, this);
+  }
+
+  get config(): TableConfig {return this.timeline.config;}
+
+  /** The last commit that the snapshot includes. Undefined for a table without commits. */
+  get instant(): string | undefined {
+    return this.timeline.commits.filter(({ time }) => time <= this.until).at(-1)?.time;
+  }
+
+  partitions(signal?: AbortSignal): Promise<readonly string[]> {
+    if (!this.allPartitions) {
+      this.allPartitions = this.metadata?.partitionPaths() ?? listPartitions(this.storage, signal);
+      this.allPartitions.catch(() => {this.allPartitions = undefined;});
+    }
+    return this.allPartitions;
+  }
+
+  private changedGroups(signal?: AbortSignal): NonNullable<Snapshot['changes']> {
+    if (!this.changes) {
+      this.changes = Promise.all([replacedGroups(this.timeline, signal), pendingCompactions(this.timeline, signal)])
+        .then(([replaced, compactions]) => ({ replaced, compactions }));
+      this.changes.catch(() => {this.changes = undefined;});
+    }
+    return this.changes;
+  }
+
+  /** All file groups of some partitions, with every slice that still exists. */
+  async fileGroups(partitions: readonly string[], signal?: AbortSignal): Promise<readonly FileGroup[]> {
+    const { timeline, groups } = this;
+    const missing = partitions.filter((partition) => !groups.has(partition));
+    if (missing.length > 0) {
+      const load = async (list: Promise<ReadonlyMap<string, readonly (BaseFile | LogFile)[]>>, partition: string) => {
+        const [files, { compactions }] = await Promise.all([list, this.changedGroups(signal)]);
+        return fileGroups(timeline, files.get(partition) ?? [], compactions);
+      };
+      const files = this.dataFiles(missing, signal);
+      for (const partition of missing) {
+        const loading = load(files, partition);
+        loading.catch(() => {groups.delete(partition);});
+        groups.set(partition, loading);
+      }
+    }
+    return (await Promise.all(partitions.map((partition) => groups.get(partition) as Promise<readonly FileGroup[]>))).flat();
+  }
+
+  private async dataFiles(partitions: readonly string[], signal?: AbortSignal): Promise<ReadonlyMap<string, readonly (BaseFile | LogFile)[]>> {
+    if (!this.metadata) {
+      return new Map(await mapParallel(partitions, 32, async (partition) => [partition, await listDataFiles(this.storage, partition, signal)] as const));
+    }
+    const files = new Map<string, (BaseFile | LogFile)[]>(partitions.map((partition) => [partition, []]));
+    for (const file of await this.metadata.files(partitions)) {files.get(file.partition)?.push(file);}
+    return files;
+  }
+
+  /** The slices that hold the table's rows, without those that cannot have a row for which the condition holds. */
+  async slices({ condition, baseOnly, groups: wanted, signal }: SliceQuery = {}): Promise<FileSlice[]> {
+    const { config, until } = this;
+    const all = wanted ? [...wanted.keys()] : await this.partitions(signal);
+    const partitions = condition ? all.filter((partition) => condition.match(partitionRanges(config, partition)) !== 'none') : all;
+    const [groups, { replaced, compactions }, cleaned] = await Promise.all([
+      this.fileGroups(partitions, signal), this.changedGroups(signal), this.cleanedFiles(signal),
+    ]);
+    const isWanted = ({ partition, fileId }: { readonly partition: string; readonly fileId: string }): boolean =>
+      wanted?.get(partition)?.has(fileId) ?? !wanted;
+    const slices = visibleSlices(wanted ? groups.filter(isWanted) : groups, replaced, compactions, { until, baseOnly });
+    const missing = cleaned.filter((file) => isWanted(file) && partitions.includes(file.partition));
+    if (missing.length > 0) {
+      const older = await replacedGroups(this.timeline, signal, await this.timeline.archived());
+      this.checkPresent(slices, missing, new Map([...older, ...replaced]));
+    }
+    return condition ? this.prune(slices, condition) : slices;
+  }
+
+  /** Files the snapshot may need although a later clean removed them. */
+  private async cleanedFiles(signal?: AbortSignal): Promise<(BaseFile | LogFile)[]> {
+    const { timeline, until } = this;
+    if (until === END_OF_TIME) {return [];}
+    const cleans = timeline.of('clean', 'completed').filter(({ time }) => time > until);
+    if (until < timeline.start) {cleans.push(...(await timeline.archived()).filter(({ action, time }) => action === 'clean' && time > until));}
+    const details = await mapParallel(cleans, 16, (instant) => instantDetails(timeline, instant, signal));
+    return details.flatMap(removedFiles).filter(({ instant }) => instant <= until);
+  }
+
+  private checkPresent(
+    slices: readonly FileSlice[], cleaned: readonly (BaseFile | LogFile)[], replaced: ReadonlyMap<string, string>,
+  ): void {
+    const present = new Map(slices.map(({ partition, fileId, instant }) => [`${partition}\n${fileId}`, instant]));
+    for (const { partition, fileId, instant } of cleaned) {
+      const key = `${partition}\n${fileId}`;
+      const gone = replaced.get(key);
+      if (gone !== undefined && gone <= this.until) {continue;}
+      if ((present.get(key) ?? '') < instant) {
+        throw new HudiError('SNAPSHOT_UNAVAILABLE', `A clean removed files that the table had at ${this.until}. Read it at a later instant`);
+      }
+    }
+  }
+
+  private async prune(slices: FileSlice[], condition: Condition): Promise<FileSlice[]> {
+    const { metadata, versions, config } = this;
+    // Statistics go by the names that columns had, and a merge function can make up values.
+    if (!metadata?.has(MetadataPartition.columnStats) || versions || slices.length === 0 || config.mergeRules().mode === 'custom') {return slices;}
+    const paths = condition.paths.filter((path) => !config.partitionFields.includes(path));
+    if (paths.length === 0) {return slices;}
+    const filesOf = ({ base, logs }: FileSlice): (BaseFile | LogFile)[] => [...base ? [base] : [], ...logs.filter(({ cdc }) => !cdc)];
+    const stats = await metadata.columnStats(slices.flatMap(filesOf), paths);
+    return slices.filter((slice) => condition.match(sliceRanges(filesOf(slice), stats, partitionRanges(config, slice.partition))) !== 'none');
+  }
+}
+
+function removedFiles(details: unknown): (BaseFile | LogFile)[] {
+  const partitions = isRecord(details) ? details.partitionMetadata : undefined;
+  const entries = partitions instanceof Map ? [...partitions.values() as Iterable<unknown>] : isRecord(partitions) ? Object.values(partitions) : [];
+  return entries.flatMap((entry) => {
+    if (!isRecord(entry) || !Array.isArray(entry.successDeleteFiles)) {return [];}
+    const partition = String(entry.partitionPath ?? '');
+    return entry.successDeleteFiles.map(String).flatMap((path) => parseDataFile(partition, path.slice(path.lastIndexOf('/') + 1), 0) ?? []);
+  });
+}
+
+function sliceRanges(
+  files: readonly { readonly partition: string; readonly name: string }[], stats: ReadonlyMap<string, ReadonlyMap<string, ColumnStats>>,
+  partition: RangeOf,
+): RangeOf {
+  return (column, type) => {
+    const known = partition(column, type);
+    if (known) {return known;}
+    let range: ValueRange | undefined;
+    for (const file of files) {
+      const own = stats.get(`${file.partition}/${file.name}`)?.get(column);
+      const next = own && statsRange(own, type);
+      if (!next) {return undefined;}
+      range = range ? joinRanges(range, next, comparator(type)) : next;
+    }
+    return range;
+  };
+}
+
+/** Reads a folder's text where only one value of the type can have led to it. */
+function exactValue(text: string, type: HudiType): unknown {
+  switch (kindOf(type)) {
+    case 'string': case 'enum': return text;
+    case 'int': return /^-?\d{1,10}$/u.test(text) ? Number(text) : undefined;
+    case 'long': return /^-?\d{1,19}$/u.test(text) ? BigInt(text) : undefined;
+    case 'boolean': return text === 'true' || (text === 'false' ? false : undefined);
+    case 'date': return /^\d{4}-\d{2}-\d{2}$/u.test(text) ? parseDate(text) : undefined;
+    default: return undefined;
+  }
+}
+
+/** @internal What a partition's folder says about its partition columns. */
+export function partitionRanges({ keyGenerator, partitionSpec, hiveStyle, urlEncoded }: TableConfig, partition: string): RangeOf {
+  // Other key generators format the values, and users can bring their own.
+  if (keyGenerator !== 'simple' && keyGenerator !== 'complex' && keyGenerator !== 'custom') {return () => undefined;}
+  const names = partitionSpec.map(({ name }) => name);
+  const raw = partition.split('/');
+  const prefixed = names.length === 1 ? partition.startsWith(`${names[0]}=`) : names.every((name, index) => raw[index]?.startsWith(`${name}=`));
+  if (prefixed !== hiveStyle || !urlEncoded && partition.includes('%')) {return () => undefined;}
+  const texts = partitionTexts(partition, names);
+  return (column, type) => {
+    const index = names.indexOf(column);
+    const text = texts?.[index];
+    // Hudi called the folder of null `default` before 0.12.
+    if (text === undefined || text === 'default' || partitionSpec[index]?.type === 'TIMESTAMP') {return undefined;}
+    // Null and an empty text share a folder.
+    if (text === null || text === NULL_PARTITION) {
+      return kindOf(type) === 'string' ? { min: '', max: '', nulls: true, values: true } : { nulls: true, values: false };
+    }
+    const value = exactValue(text, type);
+    return value === undefined ? undefined : { min: value, max: value, nulls: false, values: true };
+  };
+}

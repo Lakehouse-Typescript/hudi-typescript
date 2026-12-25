@@ -1,10 +1,13 @@
 import { Buffer } from 'node:buffer';
 import { parquetFooter, parquetReadChunks, parquetReadLayout, parquetSchema, variantShredded } from 'parquet-typescript/internal';
 import type { parquetTypes } from 'parquet-typescript/internal';
+import { boundConverter } from './column-range.js';
 import { corrupt, HudiError, UnsupportedHudiFeatureError } from './errors.js';
+import type { RangeOf, ValueRange } from './predicate.js';
 import { storedField } from './schema.js';
 import type { HudiField, HudiStruct, HudiType } from './schema.js';
 import type { HudiStorage } from './storage.js';
+import { decodeUtf8 } from './text.js';
 import { decodeUnscaled, defaultValue, floorDiv, requireConverter, same } from './values.js';
 import type { Convert } from './values.js';
 
@@ -246,6 +249,36 @@ export function constantVector(value: unknown, length: number): ColumnVector {
   return Array<unknown>(length).fill(value);
 }
 
+/** The element of a column that has at most one value per row. */
+function leafOf(tree: SchemaTree, path: readonly string[]): SchemaElement | undefined {
+  let node: SchemaTree | undefined = tree;
+  for (const name of path) {
+    node = node.children.find(({ element }) => element.name === name);
+    if (!node || node.element.repetition_type === 'REPEATED') {return undefined;}
+  }
+  return node.element.type === undefined ? undefined : node.element;
+}
+
+const signed = new Set(['INT32', 'INT64']);
+
+function chunkRange(element: SchemaElement, stored: parquetTypes.Statistics, rows: number, type: HudiType): ValueRange | undefined {
+  if (stored.null_count === undefined) {return undefined;}
+  const nulls = stored.null_count > 0n;
+  if (stored.null_count === BigInt(rows)) {return { nulls, values: false };}
+  const { type: own, read } = bindPrimitive(element);
+  const convert = boundConverter(own, type);
+  // Old writers ordered bytes as signed numbers in the fields without `_value`.
+  const [min, max] = signed.has(element.type ?? '') ? [stored.min_value ?? stored.min, stored.max_value ?? stored.max]
+    : [stored.min_value, stored.max_value];
+  if (!convert || min === undefined || max === undefined) {return undefined;}
+  const [low, high] = [min, max].map((bound) => {
+    const value = own === 'string' ? decodeUtf8(bound as Uint8Array) : read(bound);
+    // A bound cut short within a character.
+    return typeof value === 'string' && value.includes('\ufffd') ? undefined : convert(value);
+  });
+  return low === undefined || high === undefined ? undefined : { min: low, max: high, nulls, values: true };
+}
+
 /** Bytes that a row group's columns occupy, joined where the gaps between them are small. */
 function plannedRanges(metadata: FileMetaData, group: number, names: ReadonlySet<string>): [number, number][] {
   const ranges: [number, number][] = [];
@@ -274,8 +307,11 @@ export class ParquetFile {
   private readonly bound = new Map<string, Bound>();
   private readonly physical: FileMetaData;
 
+  private readonly tree: SchemaTree;
+
   private constructor(private readonly source: ByteSource, readonly metadata: FileMetaData, private readonly footerStart: number) {
     const tree = parquetSchema.parquetSchema({ schema: metadata.schema });
+    this.tree = tree;
     const fields: HudiField[] = [];
     for (const child of tree.children) {
       const part = bind(child);
@@ -315,6 +351,16 @@ export class ParquetFile {
   /** A value of the footer's key-value metadata. */
   property(key: string): string | undefined {
     return this.metadata.key_value_metadata?.find((entry) => entry.key === key)?.value;
+  }
+
+  /** What the footer says about the values in a row group, under the names that the file has for its columns. */
+  ranges(group: RowGroupInfo): RangeOf {
+    const chunks = this.metadata.row_groups[group.index]?.columns ?? [];
+    return (column, type) => {
+      const chunk = chunks.find(({ meta_data: data }) => data?.path_in_schema.join('.') === column)?.meta_data;
+      const element = chunk && leafOf(this.tree, chunk.path_in_schema);
+      return element && chunk.statistics && chunkRange(element, chunk.statistics, group.rows, type);
+    };
   }
 
   /** Reads the wanted columns of one row group. Columns the file does not have get their default. */

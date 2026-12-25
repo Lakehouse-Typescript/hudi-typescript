@@ -1,7 +1,8 @@
+import { openBaseFile } from './base-file.js';
 import { commitMetadata } from './commit-metadata.js';
 import { parseDataFile } from './file-names.js';
 import { blockSchema, cachedSchema, readLogBlocks } from './log-format.js';
-import { ParquetFile, storageSource } from './parquet-read.js';
+import { storageSource } from './parquet-read.js';
 import { fieldOf, withoutMetaFields } from './schema.js';
 import type { HudiStruct } from './schema.js';
 import type { Timeline } from './timeline.js';
@@ -35,15 +36,13 @@ export async function schemaFromFiles(timeline: Timeline, until: string | undefi
       const file = parseDataFile(partitionPath, path.slice(path.lastIndexOf('/') + 1), 0);
       const stat = file && await storage.stat(file.path, signal);
       if (!stat) {continue;}
-      const source = storageSource(storage, file.path, stat.size, signal);
       if (file.kind === 'base') {
-        if (file.extension !== 'parquet') {continue;}
-        const parquet = await ParquetFile.open(source);
-        const text = parquet.property('parquet.avro.schema');
-        return text ? cachedSchema(text) : parquet.schema;
+        const stored = await openBaseFile(storage, { ...file, size: stat.size }, { signal });
+        const text = stored.property('parquet.avro.schema');
+        return text ? cachedSchema(text) : stored.schema;
       }
       let schema: HudiStruct | undefined;
-      for await (const block of readLogBlocks(source)) {
+      for await (const block of readLogBlocks(storageSource(storage, file.path, stat.size, signal))) {
         if (block.kind === 'avro' || block.kind === 'parquet') {schema = blockSchema(block);}
       }
       if (schema) {return schema;}
