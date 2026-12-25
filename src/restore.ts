@@ -5,18 +5,19 @@ import type { BaseFile, LogFile } from './file-names.js';
 import { listDataFiles, listPartitions } from './file-view.js';
 import { removeHeartbeat } from './heartbeat.js';
 import { IndexBuilder } from './index-build.js';
-import { IndexDefinitions } from './index-definitions.js';
+import { indexedColumn, IndexDefinitions } from './index-definitions.js';
 import { withSchema } from './index-update.js';
 import { isAction, toInstantTime } from './instant.js';
 import type { InstantAction, StoredInstant } from './instant.js';
 import { removeMarkers } from './markers.js';
-import { METADATA_FOLDER } from './metadata-table.js';
+import { METADATA_FOLDER, MetadataPartition } from './metadata-table.js';
 import { MetadataWriter } from './metadata-write.js';
 import { mapParallel } from './parallel.js';
 import { PARTITION_FILE } from './partition-files.js';
 import type { TimeInput } from './read-options.js';
 import type { RollbackRequest } from './rollback.js';
 import { rollbackRecord } from './rollback.js';
+import { hasColumn } from './secondary-index.js';
 import { serviceContext } from './service.js';
 import type { ServiceOptions } from './service.js';
 import { Settings } from './settings.js';
@@ -160,10 +161,14 @@ async function run(context: WriteContext, { storage, timeline, settings }: Opene
   if (pending?.state !== 'inflight') {await writer.start(time, 'restore');}
   const definitions = await IndexDefinitions.load(storage, config, signal);
   const latest = await Snapshot.at(timeline, { metadata: false, signal });
-  const partitions = config.metadataPartitions.length > 0 ? config.metadataPartitions : config.inflightMetadataPartitions;
+  const { schema } = await latest.before(plan.target, signal);
+  const partitions = (config.metadataPartitions.length > 0 ? config.metadataPartitions : config.inflightMetadataPartitions).filter((name) => {
+    // An index goes with the column it is on.
+    const isOnColumn = name.startsWith(MetadataPartition.secondaryIndex) || name.startsWith(MetadataPartition.expressionIndex);
+    return !isOnColumn || hasColumn(schema, indexedColumn(definitions.require(name)));
+  });
   // From here on readers list the files.
   const bare = await changeTableConfig(storage, config, new Map([[METADATA_PARTITIONS_KEY, ''], [METADATA_INFLIGHT_KEY, partitions.join(',')]]));
-  const { schema } = await latest.before(plan.target, signal);
   const next = withSchema(definitions, config, latest.schema, schema, settings);
   if (next.names.length > 0) {await next.save(storage, config);}
   const requests = await undo(timeline, storage, plan.undone, signal);

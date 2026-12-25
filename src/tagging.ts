@@ -17,7 +17,7 @@ import { mapParallel } from './parallel.js';
 import type { ColumnVector } from './parquet-read.js';
 import { fieldOf, RECORD_KEY_FIELD } from './schema.js';
 import type { HudiField } from './schema.js';
-import type { RowMerge } from './scan.js';
+import type { RowMerge, SliceSource } from './scan.js';
 import { sliceReader } from './scan.js';
 import type { Settings } from './settings.js';
 import type { FileIds, Snapshot } from './snapshot.js';
@@ -76,16 +76,27 @@ function keyColumn(config: TableConfig, fields: readonly HudiField[]): (columns:
   return (columns, rows) => Array.from({ length: rows }, (_, row) => key(columns, row));
 }
 
-function keyFields({ config, stored }: Snapshot): HudiField[] {
+function keyFields({ config, stored }: SliceSource): HudiField[] {
   const names = config.metaFields ? [RECORD_KEY_FIELD] : config.recordKeyFields.map((name) => name.split('.')[0] as string);
   return [...new Set(names)].flatMap((name) => fieldOf(stored, name) ?? []);
 }
 
 /** @internal Reads the keys of a slice's rows, a part at a time. */
-export async function* sliceKeys(snapshot: Snapshot, slice: FileSlice, merge: RowMerge | undefined, signal?: AbortSignal): AsyncGenerator<ColumnVector, void, undefined> {
-  const fields = keyFields(snapshot);
-  const keys = keyColumn(snapshot.config, fields);
-  for await (const { rows, columns } of sliceReader(snapshot, fields, { merge, signal }).read(slice)) {yield keys(columns, rows);}
+export async function* sliceKeys(source: SliceSource, slice: FileSlice, merge: RowMerge | undefined, signal?: AbortSignal): AsyncGenerator<ColumnVector, void, undefined> {
+  for await (const { keys } of keyedRows(source, slice, [], merge, signal)) {yield keys;}
+}
+
+/** @internal Reads some columns of a slice's rows with their keys, a part at a time. */
+export async function* keyedRows(
+  source: SliceSource, slice: FileSlice, wanted: readonly HudiField[], merge: RowMerge | undefined, signal?: AbortSignal,
+): AsyncGenerator<{ readonly keys: ColumnVector; readonly columns: readonly ColumnVector[] }, void, undefined> {
+  const own = keyFields(source);
+  const fields = [...own, ...wanted.filter(({ name }) => !own.some((field) => field.name === name))];
+  const keys = keyColumn(source.config, own);
+  const slots = wanted.map(({ name }) => fields.findIndex((field) => field.name === name));
+  for await (const { rows, columns } of sliceReader(source, fields, { merge, signal }).read(slice)) {
+    yield { keys: keys(columns, rows), columns: slots.map((slot) => columns[slot] as ColumnVector) };
+  }
 }
 
 /** @internal Whether a commit that wrote to the slice's log says that it inserted or deleted rows there, or whether that is unknown. */

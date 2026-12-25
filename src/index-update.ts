@@ -1,4 +1,5 @@
 import { columnsToIndex, columnStatsDefinition, droppedStats, fromColumnStats, indexedFields, joinSummaries, toColumnStats } from './column-stats.js';
+import type { StatsVersion } from './column-stats.js';
 import { statFileName } from './conflicts.js';
 import { statsVersion } from './create-table.js';
 import type { Draft, WrittenFile } from './draft.js';
@@ -23,16 +24,18 @@ import { encodeUtf8 } from './text.js';
 const maintained: ReadonlySet<string> = new Set([
   MetadataPartition.files, MetadataPartition.columnStats, MetadataPartition.partitionStats, MetadataPartition.bloomFilters, MetadataPartition.recordIndex,
 ]);
+const isMaintained = (name: string): boolean =>
+  maintained.has(name) || name.startsWith(MetadataPartition.secondaryIndex) || name.startsWith(MetadataPartition.expressionIndex);
 
 /** @internal Rejects a table with an index that writes would leave behind. */
 export function checkIndexes(config: TableConfig): void {
-  const unknown = config.metadataPartitions.filter((name) => !maintained.has(name));
+  const unknown = config.writtenMetadataPartitions.filter((name) => !isMaintained(name));
   if (unknown.length > 0) {throw new UnsupportedHudiFeatureError(`Writes cannot keep the index ${unknown.join(', ')} up to date`);}
 }
 
 /** @internal The columns that a table keeps statistics of. */
 export function statisticsFields(config: TableConfig, schema: HudiStruct, definitions: IndexDefinitions, settings: Settings): HudiField[] {
-  if (!config.metadataPartitions.includes(MetadataPartition.columnStats)) {return [];}
+  if (!config.writtenMetadataPartitions.includes(MetadataPartition.columnStats)) {return [];}
   const version = statsVersion(config);
   const definition = definitions.get(MetadataPartition.columnStats);
   const names = definition && definition.sourceFields.length > 0 ? definition.sourceFields : columnsToIndex(schema, config.metaFields, version, settings.get);
@@ -72,7 +75,13 @@ export async function indexChanges(update: IndexUpdate): Promise<IndexChanges[]>
   const { now: { config }, draft, metadata } = update;
   const changes: IndexChanges[] = [{ partition: MetadataPartition.files, records: fileRecords(draft) }];
   if (metadata.has(MetadataPartition.columnStats)) {changes.push({ partition: MetadataPartition.columnStats, records: columnRecords(update) });}
-  if (metadata.has(MetadataPartition.partitionStats)) {changes.push({ partition: MetadataPartition.partitionStats, records: await partitionRecords(update) });}
+  if (metadata.has(MetadataPartition.partitionStats)) {
+    const source: PartitionSource = {
+      fields: update.fields, version: statsVersion(config), summaryOf: rowsOf, keyOf: partitionStatsKey,
+      storedStats: (files, columns) => metadata.columnStats(files, columns),
+    };
+    changes.push({ partition: MetadataPartition.partitionStats, records: await partitionRecords(update, source) });
+  }
   if (metadata.has(MetadataPartition.bloomFilters)) {changes.push({ partition: MetadataPartition.bloomFilters, records: bloomRecords(update) });}
   if (metadata.has(MetadataPartition.recordIndex)) {changes.push(...await keyChanges(update, config));}
   return changes;
@@ -135,8 +144,21 @@ function columnRecords({ draft, fields, now }: IndexUpdate): Map<string, Metadat
 /** Partitions with more statistics than this get wider bounds rather than exact ones. */
 const exactLimit = 10_000;
 
-async function partitionRecords({ draft, now, metadata, fields }: IndexUpdate): Promise<Map<string, MetadataRecord>> {
-  const version = statsVersion(now.config);
+/** @internal Where the statistics of partitions come from. */
+export interface PartitionSource {
+  readonly fields: readonly HudiField[];
+  readonly version: StatsVersion;
+  /** What a new file has in a column. Undefined for one without values. */
+  readonly summaryOf: (file: WrittenFile, field: HudiField) => ColumnSummary | undefined;
+  /** What older files have. */
+  readonly storedStats: MetadataTable['columnStats'];
+  readonly keyOf: (partition: string, column: string) => string;
+}
+
+/** @internal The statistics of the partitions that a commit changes. */
+export async function partitionRecords(
+  { draft, now }: Pick<IndexUpdate, 'draft' | 'now'>, { fields, version, summaryOf, storedStats, keyOf }: PartitionSource,
+): Promise<Map<string, MetadataRecord>> {
   const files = new Map<string, WrittenFile[]>(Array.from(draft.replaced?.keys() ?? [], (partition) => [partition, []]));
   const gone = new Set([...draft.replaced ?? []].flatMap(([partition, ids]) => ids.map((id) => groupKey(partition, id))));
   const shrunk = new Set([...draft.replaced ?? []].filter(([, ids]) => ids.length > 0).map(([partition]) => partition));
@@ -156,10 +178,10 @@ async function partitionRecords({ draft, now, metadata, fields }: IndexUpdate): 
     left.get(slice.partition)?.push(...filesOf(slice).filter(({ name }) => !compacted?.has(name)));
   }
   const isExact = slices.length * fields.length <= exactLimit;
-  const stats = isExact ? await metadata.columnStats([...left.values()].flat(), fields.map(({ name }) => name)) : undefined;
+  const stats = isExact ? await storedStats([...left.values()].flat(), fields.map(({ name }) => name)) : undefined;
   const records = new Map<string, MetadataRecord>();
   const put = (partition: string, field: HudiField, value: ColumnStats): void => {
-    records.set(partitionStatsKey(partition, field.name), { kind: MetadataKind.partitionStats, stats: value });
+    records.set(keyOf(partition, field.name), { kind: MetadataKind.partitionStats, stats: value });
   };
   for (const [partition, written] of files) {
     const older = left.get(partition);
@@ -169,7 +191,7 @@ async function partitionRecords({ draft, now, metadata, fields }: IndexUpdate): 
       continue;
     }
     for (const field of fields) {
-      const own = written.flatMap((file) => rowsOf(file, field) ?? []);
+      const own = written.flatMap((file) => summaryOf(file, field) ?? []);
       const others = older && stats ? older.map((file) => {
         const known = stats.get(`${file.partition}/${file.name}`)?.get(field.name);
         return known && fromColumnStats(field, known);

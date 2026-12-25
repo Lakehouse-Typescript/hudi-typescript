@@ -98,8 +98,8 @@ function metadataPartitions(options: CreateTableOptions, given: ReadonlyMap<stri
   ];
 }
 
-/** Whether a record index finds a key in the whole table or within a partition. */
-function recordIndexKind(settings: Settings): 'table' | 'partition' {
+/** @internal Whether a record index finds a key in the whole table or within a partition. */
+export function recordIndexKind(settings: Settings): 'table' | 'partition' {
   const whole = settings.flag('hoodie.metadata.global.record.level.index.enable', settings.flag('hoodie.metadata.record.index.enable', false));
   return settings.flag('hoodie.metadata.record.level.index.enable', false) && !whole ? 'partition' : 'table';
 }

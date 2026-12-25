@@ -62,7 +62,7 @@ export class TableWriter {
     const { schema } = snapshot;
     this.format = new BaseFileFormat(settings, schema);
     this.generator = keyGenerator(config, schema.fields, settings.get);
-    this.hasRecordIndex = snapshot.metadata?.has(MetadataPartition.recordIndex) === true;
+    this.hasRecordIndex = config.writtenMetadataPartitions.includes(MetadataPartition.recordIndex);
     this.groups = new GroupWriter(transaction, this.format, merge, statisticsFields(config, schema, definitions, settings));
     this.buckets = index.kind === 'buckets' ? new BucketIndex(settings) : undefined;
     const { buckets } = this;

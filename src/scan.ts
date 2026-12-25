@@ -117,9 +117,12 @@ export interface ReaderOptions extends Pick<SlicePlan, 'within' | 'condition' | 
   readonly merge: RowMerge | undefined;
 }
 
+/** @internal What reading a slice takes from the table. */
+export type SliceSource = Pick<Snapshot, 'config' | 'storage' | 'timeline' | 'versions' | 'stored' | 'until'>;
+
 /** @internal Reads columns of a snapshot's slices. */
 export function sliceReader(
-  { config, storage, timeline, versions, stored, until }: Snapshot, columns: readonly HudiField[], { merge, ...options }: ReaderOptions,
+  { config, storage, timeline, versions, stored, until }: SliceSource, columns: readonly HudiField[], { merge, ...options }: ReaderOptions,
 ): SliceReader {
   return new SliceReader({
     ...options, storage, timeline, schema: stored, columns, until, rules: config.mergeRules(), custom: merge && customMerge(merge),

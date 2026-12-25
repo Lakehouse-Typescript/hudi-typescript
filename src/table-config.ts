@@ -150,6 +150,9 @@ export class TableConfig {
   /** Partitions of the metadata table that someone is building. */
   get inflightMetadataPartitions(): string[] {return list(this.properties.get(METADATA_INFLIGHT_KEY));}
 
+  /** Partitions of the metadata table that writers keep up to date. */
+  get writtenMetadataPartitions(): string[] {return [...new Set([...this.metadataPartitions, ...this.inflightMetadataPartitions])];}
+
   /** Undefined takes a setting away. */
   with(changes: ReadonlyMap<string, string | undefined>): TableConfig {
     const next = new Map(this.properties);

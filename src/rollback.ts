@@ -96,7 +96,7 @@ export function rollbackRecord(storage: WritableStorage, time: string, startedAt
 export async function removeWrites(timeline: TimelineWriter, { time, requests }: RollbackPlan): Promise<void> {
   const { storage, config } = timeline;
   await mapParallel(requests.flatMap(({ files }) => files), 32, async (file) => storage.remove(file));
-  if (config.metadataPartitions.length > 0) {await new MetadataWriter(storage, config).undo(time, config.metadataPartitions);}
+  if (config.metadataPartitions.length > 0) {await new MetadataWriter(storage, config).undo(time, config.writtenMetadataPartitions);}
 }
 
 /** Carries out a rollback of a pending commit. Doing a part of it again does no harm. */

@@ -177,15 +177,20 @@ export class MetadataTable {
     private readonly signal?: AbortSignal,
   ) {}
 
-  /** Undefined for a table without one. */
-  static async open(data: Timeline, signal?: AbortSignal): Promise<MetadataTable | undefined> {
+  /** Undefined for a table without one. Writers also need the partitions that someone is `building`. */
+  static async open(data: Timeline, signal?: AbortSignal, building = false): Promise<MetadataTable | undefined> {
     const partitions = data.config.metadataPartitions;
     if (!partitions.includes(MetadataPartition.files)) {return undefined;}
     const storage = subStorage(data.storage, METADATA_FOLDER);
     const config = await readTableConfig(storage, signal);
     if (!config) {return undefined;}
     const timeline = await loadTimeline(storage, config, signal);
-    return new MetadataTable(timeline, partitions, await validInstants(data, timeline, signal), signal);
+    const table = new MetadataTable(timeline, partitions, await validInstants(data, timeline, signal), signal);
+    if (!building) {return table;}
+    const added = data.config.writtenMetadataPartitions.filter((name) => !partitions.includes(name));
+    // Before it has file groups, whoever builds a partition will find this commit by itself.
+    const started = (await mapParallel(added, 8, async (name) => (await table.groups(name)).length > 0 ? [name] : [])).flat();
+    return started.length === 0 ? table : new MetadataTable(timeline, [...partitions, ...started], table.within, signal);
   }
 
   has(partition: string): boolean {
@@ -381,10 +386,12 @@ export class MetadataTable {
   }
 
   /** Bloom filters of base files, by file path. */
-  async bloomFilters(files: readonly { readonly partition: string; readonly name: string }[]): Promise<ReadonlyMap<string, StoredBloomFilter>> {
+  async bloomFilters(
+    files: readonly { readonly partition: string; readonly name: string }[], index: string = MetadataPartition.bloomFilters,
+  ): Promise<ReadonlyMap<string, StoredBloomFilter>> {
     const wanted = new Map(files.map(({ partition, name }) => [bloomFilterKey(partition, name), `${partition}/${name}`]));
     const found = new Map<string, StoredBloomFilter>();
-    for (const [key, { bloomFilter }] of await this.lookup(MetadataPartition.bloomFilters, wanted.keys())) {
+    for (const [key, { bloomFilter }] of await this.lookup(index, wanted.keys())) {
       if (bloomFilter && !bloomFilter.deleted) {found.set(wanted.get(key) as string, bloomFilter);}
     }
     return found;

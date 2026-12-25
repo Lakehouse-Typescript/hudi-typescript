@@ -3,11 +3,14 @@ import { openBaseFile } from './base-file.js';
 import { BLOOM_FILTER_FOOTER_KEY, BLOOM_FILTER_TYPE_FOOTER_KEY, OLD_BLOOM_FILTER_FOOTER_KEY } from './bloom-filter.js';
 import { joinSummaries, toColumnStats } from './column-stats.js';
 import { statsVersion } from './create-table.js';
+import { HudiError, UnsupportedHudiFeatureError } from './errors.js';
+import { expressionIndex, fileRecord, readExpressions } from './expression-index.js';
+import type { FileEntry } from './expression-index.js';
 import type { BaseFile, LogFile } from './file-names.js';
 import type { FileSlice } from './file-view.js';
 import type { IndexDefinitions } from './index-definitions.js';
 import { statisticsFields } from './index-update.js';
-import { bloomFilterKey, columnStatsKey, instantMillis, MetadataKind, partitionName, partitionStatsKey } from './metadata-record.js';
+import { bloomFilterKey, columnStatsKey, expressionPartitionKey, instantMillis, MetadataKind, partitionName, partitionStatsKey } from './metadata-record.js';
 import type { MetadataRecord } from './metadata-record.js';
 import { MetadataPartition } from './metadata-table.js';
 import { fileListRecords } from './metadata-write.js';
@@ -17,6 +20,7 @@ import type { ColumnSummary } from './parquet-write.js';
 import type { RowMerge } from './scan.js';
 import { sliceReader } from './scan.js';
 import type { HudiField } from './schema.js';
+import { readEntries, secondaryEntry, secondaryIndex } from './secondary-index.js';
 import type { Settings } from './settings.js';
 import type { Snapshot } from './snapshot.js';
 import { sliceKeys } from './tagging.js';
@@ -60,8 +64,11 @@ export class IndexBuilder {
   private readonly summaries = new Map<string, Promise<readonly (ColumnSummary | undefined)[]>>();
   private readonly filters = new Map<string, Promise<MetadataRecord>>();
   private readonly keys = new Map<string, Promise<readonly string[]>>();
+  private readonly entries = new Map<string, Promise<ReadonlySet<string>>>();
+  private readonly results = new Map<string, Promise<FileEntry>>();
 
-  constructor(private readonly merge: RowMerge | undefined, private readonly signal: AbortSignal | undefined) {}
+  /** `uniqueKeys` rejects keys that a new record index could not tell apart. */
+  constructor(private readonly merge: RowMerge | undefined, private readonly signal: AbortSignal | undefined, private readonly uniqueKeys = false) {}
 
   async build(names: readonly string[], source: IndexSource): Promise<IndexStart[]> {
     const files = await completedFiles(source, this.signal);
@@ -87,8 +94,60 @@ export class IndexBuilder {
         return [{ partition, groups: settings.number('hoodie.metadata.index.partition.stats.file.group.count', 1, 1), records: await this.partitionStats(source) }];
       case MetadataPartition.bloomFilters:
         return [{ partition, groups: settings.number('hoodie.metadata.index.bloom.filter.file.group.count', 4, 1), records: await this.bloomFilters(source, files) }];
-      default: return this.recordIndex(source);
+      case MetadataPartition.recordIndex: return this.recordIndex(source);
+      default:
+        if (partition.startsWith(MetadataPartition.secondaryIndex)) {return [await this.secondaryIndex(partition, source)];}
+        if (partition.startsWith(MetadataPartition.expressionIndex)) {return [await this.expressionIndex(partition, source)];}
+        throw new UnsupportedHudiFeatureError(`There is no way to build the index ${partition}`);
     }
+  }
+
+  private async secondaryIndex(partition: string, { now, settings, definitions }: IndexSource): Promise<IndexStart> {
+    const definition = definitions.require(partition);
+    const index = secondaryIndex(definition, now.stored.fields);
+    const records = new Map<string, MetadataRecord>();
+    const found = await mapParallel(await now.slices({ signal: this.signal }), 4, (slice) => {
+      const key = [JSON.stringify(definition), slice.base?.path ?? '', ...slice.logs.map(({ path }) => path)].join('\n');
+      let entries = this.entries.get(key);
+      if (!entries) {
+        const own = new Set<string>();
+        entries = readEntries(now, slice, [index], this.merge, this.signal, (_, entry) => {own.add(entry);}).then(() => own);
+        this.entries.set(key, entries);
+      }
+      return entries;
+    });
+    for (const own of found) {for (const entry of own) {records.set(entry, secondaryEntry);}}
+    return { partition, records, groups: groupCount(settings, records.size), shardKey: index.shardKey };
+  }
+
+  /** Has entries for the newest files, as those are what readers look at. */
+  private async expressionIndex(partition: string, { now, settings, definitions }: IndexSource): Promise<IndexStart> {
+    const definition = definitions.require(partition);
+    const index = expressionIndex(definition, now.stored.fields, settings);
+    const { field, version, kind } = index;
+    const records = new Map<string, MetadataRecord>();
+    const totals = new Map<string, ColumnSummary>();
+    await mapParallel(await now.slices({ signal: this.signal }), 8, async ({ partition: folder, base, logs }) => {
+      for (const file of [...base ? [base] : [], ...logs.filter(({ cdc }) => !cdc)]) {
+        const key = `${JSON.stringify(definition)}\n${file.path}`;
+        let result = this.results.get(key);
+        if (!result) {
+          result = readExpressions(now, file, [index], this.signal).then(([own]) => own);
+          this.results.set(key, result);
+        }
+        const entry = await result;
+        if (!entry) {continue;}
+        const [name, record] = fileRecord(index, file, entry, file.instant);
+        records.set(name, record);
+        if (kind === 'bloom') {continue;}
+        const known = totals.get(folder);
+        totals.set(folder, known ? joinSummaries(field, known, entry as ColumnSummary) : entry as ColumnSummary);
+      }
+    });
+    for (const [folder, total] of totals) {
+      records.set(expressionPartitionKey(folder, field.name), { kind: MetadataKind.partitionStats, stats: toColumnStats(partitionName(folder), field, total, version, true) });
+    }
+    return { partition, records, groups: settings.number('hoodie.metadata.index.expression.file.group.count', 2, 1) };
   }
 
   private fields({ now, settings, definitions }: IndexSource): HudiField[] {
@@ -198,7 +257,13 @@ export class IndexBuilder {
       const name = byPartition ? from : '';
       let records = parts.get(name);
       if (!records) {records = new Map(); parts.set(name, records);}
-      for (const key of found[index] ?? []) {records.set(key, record);}
+      for (const key of found[index] ?? []) {
+        if (this.uniqueKeys && records.has(key)) {
+          const place = byPartition ? `the partition ${JSON.stringify(from)}` : 'the table';
+          throw new HudiError('INVALID_OPERATION', `A record index needs keys that are unique in ${place}. ${JSON.stringify(key)} belongs to several rows`);
+        }
+        records.set(key, record);
+      }
     }
     return Array.from(parts, ([dataPartition, records]) => ({
       partition, records, groups: groupCount(settings, records.size, byPartition), ...(byPartition && { dataPartition }),

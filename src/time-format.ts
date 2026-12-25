@@ -25,17 +25,17 @@ function zoneParts(zone: string, ms: number): Record<string, number> {
 
 const fixedZone = /^(?:GMT|UTC)?([+-])(\d{1,2})(?::?(\d{2}))?$/u;
 
-/** @internal Minutes that a zone is ahead of UTC at some time. */
+/** @internal Seconds that a zone is ahead of UTC at some time. */
 export function zoneOffset(zone: Zone, ms: number): number {
-  if (zone === undefined) {return -new Date(ms).getTimezoneOffset();}
+  if (zone === undefined) {return Math.round(new Date(ms).getTimezoneOffset() * -60);}
   if (/^(?:UTC|GMT|Z|Etc\/UTC)$/u.test(zone)) {return 0;}
   const fixed = fixedZone.exec(zone);
-  if (fixed) {return (Number(fixed[2]) * 60 + Number(fixed[3] ?? 0)) * (fixed[1] === '-' ? -1 : 1);}
+  if (fixed) {return (Number(fixed[2]) * 60 + Number(fixed[3] ?? 0)) * 60 * (fixed[1] === '-' ? -1 : 1);}
   const { year = 0, month = 1, day = 1, hour = 0, minute = 0, second = 0, era = 0 } = zoneParts(zone, ms);
   const local = new Date(0);
   local.setUTCFullYear(era ? 1 - year : year, month - 1, day);
   local.setUTCHours(hour, minute, second);
-  return Math.round((local.getTime() - Math.floor(ms / 1000) * 1000) / 60_000);
+  return Math.round((local.getTime() - Math.floor(ms / 1000) * 1000) / 1000);
 }
 
 const months = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
@@ -72,15 +72,21 @@ function tokens(pattern: string): Token[] {
 
 const dayMs = 86_400_000;
 
+/** `Date.UTC` takes the years up to 99 for those of the last century. */
+function startOfYear(year: number): number {
+  const date = new Date(0);
+  return date.setUTCFullYear(year, 0, 1);
+}
+
 /** Year and week of ISO 8601. */
 function isoWeek(date: Date): [year: number, week: number] {
   const thursday = new Date(date.getTime() + (4 - (date.getUTCDay() || 7)) * dayMs);
   const year = thursday.getUTCFullYear();
-  return [year, Math.floor((thursday.getTime() - Date.UTC(year, 0, 1)) / dayMs / 7) + 1];
+  return [year, Math.floor((thursday.getTime() - startOfYear(year)) / dayMs / 7) + 1];
 }
 
 function offsetText(offset: number, colon: boolean): string {
-  const size = Math.abs(offset);
+  const size = Math.floor(Math.abs(offset) / 60);
   return `${offset < 0 ? '-' : '+'}${String(Math.floor(size / 60)).padStart(2, '0')}${colon ? ':' : ''}${String(size % 60).padStart(2, '0')}`;
 }
 
@@ -88,7 +94,7 @@ function year(value: number, count: number): string {
   return count === 2 ? String(Math.abs(value) % 100).padStart(2, '0') : `${value < 0 ? '-' : ''}${String(Math.abs(value)).padStart(count, '0')}`;
 }
 
-function print(letter: string, count: number, date: Date, offset: number, zone: Zone): string {
+function print(letter: string, count: number, date: Date, offset: number, zone: Zone, micros: number): string {
   const pad = (value: number): string => String(value).padStart(count, '0');
   const name = (names: readonly string[], index: number): string => count >= 4 ? names[index] as string : (names[index] as string).slice(0, 3);
   switch (letter) {
@@ -100,7 +106,7 @@ function print(letter: string, count: number, date: Date, offset: number, zone: 
     case 'w': return pad(isoWeek(date)[1]);
     case 'e': return pad(date.getUTCDay() || 7);
     case 'E': return name(days, date.getUTCDay());
-    case 'D': return pad(Math.floor((date.getTime() - Date.UTC(date.getUTCFullYear(), 0, 1)) / dayMs) + 1);
+    case 'D': return pad(Math.floor((date.getTime() - startOfYear(date.getUTCFullYear())) / dayMs) + 1);
     case 'M': return count >= 3 ? name(months, date.getUTCMonth()) : pad(date.getUTCMonth() + 1);
     case 'd': return pad(date.getUTCDate());
     case 'a': return date.getUTCHours() < 12 ? 'AM' : 'PM';
@@ -110,31 +116,39 @@ function print(letter: string, count: number, date: Date, offset: number, zone: 
     case 'k': return pad(date.getUTCHours() || 24);
     case 'm': return pad(date.getUTCMinutes());
     case 's': return pad(date.getUTCSeconds());
-    case 'S': return String(date.getUTCMilliseconds()).padStart(3, '0').padEnd(count, '0').slice(0, count);
+    case 'S': return `${String(date.getUTCMilliseconds()).padStart(3, '0')}${String(micros).padStart(3, '0')}`.padEnd(count, '0').slice(0, count);
     case 'Z': return count >= 3 ? zone ?? Intl.DateTimeFormat().resolvedOptions().timeZone : offsetText(offset, count === 2);
     default: {
       const style = count >= 4 ? 'long' : 'short';
       const parts = new Intl.DateTimeFormat('en-US', { ...(zone !== undefined && { timeZone: zone }), timeZoneName: style })
-        .formatToParts(date.getTime() - offset * 60_000);
+        .formatToParts(date.getTime() - offset * 1000);
       return parts.find(({ type }) => type === 'timeZoneName')?.value ?? '';
     }
   }
 }
 
-/** @internal Compiles a date pattern as the Joda-Time library reads it, such as `yyyy/MM/dd`. */
-export function dateFormatter(pattern: string): (ms: number, zone: Zone) => string {
+/**
+ * @internal Compiles a date pattern as the Joda-Time library reads it, such as `yyyy/MM/dd`. `micros` come on top of the milliseconds.
+ * Java's own formatter, which Spark uses, puts a plus in front of years with more than four digits.
+ */
+export function dateFormatter(pattern: string, hasPlus = false): (ms: number, zone: Zone, micros?: number) => string {
   const steps = tokens(pattern);
-  return (ms, zone) => {
+  return (ms, zone, micros = 0) => {
     const offset = zoneOffset(zone, ms);
-    const local = new Date(ms + offset * 60_000);
+    const local = new Date(ms + offset * 1000);
     let text = '';
-    for (const step of steps) {text += 'text' in step ? step.text : print(step.letter, step.count, local, offset, zone);}
+    for (const step of steps) {
+      if (hasPlus && 'letter' in step && step.letter === 'y' && step.count >= 4 && local.getUTCFullYear() > 9999) {text += '+';}
+      text += 'text' in step ? step.text : print(step.letter, step.count, local, offset, zone, micros);
+    }
     return text;
   };
 }
 
 export interface ParsedDate {
   readonly ms: number;
+  /** What the text says beyond milliseconds. */
+  readonly micros?: number;
   /** The zone the text names. */
   readonly offset?: number;
 }
@@ -151,6 +165,7 @@ export function dateParser(pattern: string): (text: string, zone: Zone) => Parse
   return (text, zone) => {
     const found: Record<string, number> = {};
     let offset: number | undefined;
+    let micros = 0;
     let position = 0;
     for (const [index, step] of steps.entries()) {
       if ('text' in step) {
@@ -166,6 +181,7 @@ export function dateParser(pattern: string): (text: string, zone: Zone) => Parse
         match = new RegExp(`^${'yYx'.includes(letter) ? '[+-]?' : ''}\\d{1,${width}}`, 'u').exec(rest);
         if (!match) {return undefined;}
         found[letter] = letter === 'S' ? Number(match[0].padEnd(3, '0').slice(0, 3)) : Number(match[0]);
+        if (letter === 'S') {micros = Number(match[0].slice(3, 6).padEnd(3, '0'));}
         if ('yY'.includes(letter) && count === 2 && match[0].length === 2) {
           const pivot = new Date().getUTCFullYear() - 50;
           found[letter] = pivot + ((Number(match[0]) - pivot % 100) + 100) % 100;
@@ -177,7 +193,7 @@ export function dateParser(pattern: string): (text: string, zone: Zone) => Parse
         if (/^[+-]/u.test(name)) {offset = zoneOffset(name, 0);}
         else {
           const wall = localTime(found);
-          offset = zoneOffset(name, wall - zoneOffset(name, wall) * 60_000);
+          offset = zoneOffset(name, wall - zoneOffset(name, wall) * 1000);
         }
       } else {
         const names = letter === 'M' ? months : letter === 'E' ? days : letter === 'a' ? ['AM', 'PM'] : undefined;
@@ -193,9 +209,9 @@ export function dateParser(pattern: string): (text: string, zone: Zone) => Parse
     if (position !== text.length) {return undefined;}
     const wall = localTime(found);
     if (Number.isNaN(wall)) {return undefined;}
-    if (offset !== undefined) {return { ms: wall - offset * 60_000, offset };}
-    const guess = wall - zoneOffset(zone, wall) * 60_000;
-    return { ms: wall - zoneOffset(zone, guess) * 60_000 };
+    if (offset !== undefined) {return { ms: wall - offset * 1000, micros, offset };}
+    const guess = wall - zoneOffset(zone, wall) * 1000;
+    return { ms: wall - zoneOffset(zone, guess) * 1000, micros };
   };
 }
 

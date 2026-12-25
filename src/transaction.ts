@@ -5,6 +5,7 @@ import { checkConflicts } from './conflicts.js';
 import { schemaName } from './create-table.js';
 import type { Draft } from './draft.js';
 import { HudiCommitConflictError, HudiError, UnsupportedHudiFeatureError } from './errors.js';
+import { expressionChanges, expressionEntries, expressionIndexes } from './expression-index.js';
 import { Heartbeat } from './heartbeat.js';
 import { IndexDefinitions } from './index-definitions.js';
 import { checkIndexes, indexChanges, statisticsFields, withSchema } from './index-update.js';
@@ -21,6 +22,7 @@ import { pendingRollbacks, rollbackFailedWrites } from './rollback.js';
 import { EVOLVED_SCHEMA_KEY, printEvolvedSchema } from './schema-evolution.js';
 import { printAvroSchema } from './schema.js';
 import type { HudiStruct } from './schema.js';
+import { secondaryChanges, secondaryIndexes } from './secondary-index.js';
 import { Settings } from './settings.js';
 import { Snapshot } from './snapshot.js';
 import { joinKey, requireWritable } from './storage.js';
@@ -117,7 +119,7 @@ export class Transaction {
     const { storage, config, instant, action, created } = this;
     try {
       await mapParallel(created, 32, async (path) => storage.remove(path));
-      if (config.metadataPartitions.length > 0) {await new MetadataWriter(storage, config).undo(instant, config.metadataPartitions);}
+      if (config.metadataPartitions.length > 0) {await new MetadataWriter(storage, config).undo(instant, config.writtenMetadataPartitions);}
       const timeline = new TimelineWriter(storage, config);
       await (keepsPlan ? timeline.withdraw(instant, action) : timeline.remove(instant, action));
       await removeMarkers(storage, instant);
@@ -169,6 +171,10 @@ export interface Begun extends Opened {
 export async function transactionOf({ storage, timeline, settings, instant, action, heartbeat }: Begun, keepsPlan: boolean, signal: AbortSignal | undefined): Promise<Transaction> {
   try {
     const [snapshot, definitions] = await Promise.all([Snapshot.at(timeline, { signal }), IndexDefinitions.load(storage, timeline.config, signal)]);
+    // Fails on indexes that cannot be kept up to date before anything is written.
+    const { stored: { fields } } = snapshot;
+    secondaryIndexes(timeline.config, definitions, fields);
+    expressionIndexes(timeline.config, definitions, fields, settings);
     return new Transaction(storage, snapshot, settings, definitions, instant, action, heartbeat, signal);
   } catch (error) {
     await new Transaction(storage, undefined as never, settings, undefined as never, instant, action, heartbeat, signal).abort(keepsPlan);
@@ -226,6 +232,11 @@ export interface Completion {
 /** @internal Makes what a transaction wrote visible, if it still fits the table. */
 export async function publish(context: WriteContext, transaction: Transaction, draft: Draft, { action, operation, compacted = false, check }: Completion): Promise<void> {
   const { storage, snapshot, instant, heartbeat, signal } = transaction;
+  // Rows that only move to other files keep their values.
+  const [values, entries] = await Promise.all([
+    compacted || operation === 'CLUSTER' ? [] : secondaryChanges(snapshot, transaction.definitions, draft, instant, context.merge, signal),
+    expressionEntries(snapshot, transaction.definitions, draft, instant, transaction.settings, signal),
+  ]);
   await withLock(context, transaction.settings, async (lock) => {
     signal?.throwIfAborted();
     const { timeline, settings } = await openForWrite(storage, context.given, signal);
@@ -236,10 +247,10 @@ export async function publish(context: WriteContext, transaction: Transaction, d
       throw new HudiCommitConflictError(`Another writer took commit ${instant} for a failed one and rolled it back`);
     }
     const [now, metadata, known] = await Promise.all([
-      Snapshot.at(timeline, { metadata: false, signal }), MetadataTable.open(timeline, signal), IndexDefinitions.load(storage, config, signal),
+      Snapshot.at(timeline, { metadata: false, signal }), MetadataTable.open(timeline, signal, true), IndexDefinitions.load(storage, config, signal),
     ]);
     await check(now);
-    if (config.metadataPartitions.some((name) => !transaction.config.metadataPartitions.includes(name) || !known.same(transaction.definitions, name))) {
+    if (config.writtenMetadataPartitions.some((name) => !transaction.config.writtenMetadataPartitions.includes(name) || !known.same(transaction.definitions, name))) {
       throw new HudiCommitConflictError(`The table got a new index while commit ${instant} was being written. Nothing of ${instant} is visible`);
     }
     const schema = draft.schema ?? snapshot.schema;
@@ -250,7 +261,8 @@ export async function publish(context: WriteContext, transaction: Transaction, d
         if (definitions.names.length > 0) {await definitions.save(storage, config);}
       }
       const fields = statisticsFields(config, schema, definitions, settings);
-      const changes = await indexChanges({ instant, draft, now, metadata, fields, definitions });
+      const update = { instant, draft, now, metadata, fields, definitions };
+      const changes = [...await indexChanges(update), ...values.filter(({ partition }) => metadata.has(partition)), ...await expressionChanges(entries, update)];
       await new MetadataWriter(storage, config).commit(instant, changes, metadata);
     }
     const versions = snapshot.versions?.current;

@@ -5,12 +5,14 @@ import { commitMetadata, instantDetails, requestedDetails } from './commit-metad
 import type { CommitMetadata } from './commit-metadata.js';
 import { isLogStat } from './conflicts.js';
 import { invalid } from './errors.js';
+import { expressionRemovals } from './expression-index.js';
 import { groupKey } from './file-view.js';
 import type { FileGroup, FileSlice } from './file-view.js';
 import { IndexDefinitions } from './index-definitions.js';
 import { removalChanges, statisticsFields } from './index-update.js';
 import { formatInstant, shiftInstant } from './instant.js';
 import type { StoredInstant } from './instant.js';
+import { MetadataTable } from './metadata-table.js';
 import { MetadataWriter } from './metadata-write.js';
 import { mapParallel } from './parallel.js';
 import { PARTITION_FILE } from './partition-files.js';
@@ -206,8 +208,10 @@ function finish(context: WriteContext, { time, plan }: Task, startedAt: number):
     // Another writer may have done the same work.
     if (timeline.of('clean').find((instant) => instant.time === time)?.state !== 'inflight') {return;}
     const { config } = timeline;
-    const [now, definitions] = await Promise.all([Snapshot.at(timeline, { signal }), IndexDefinitions.load(storage, config, signal)]);
-    const { metadata, schema } = now;
+    const [now, metadata, definitions] = await Promise.all([
+      Snapshot.at(timeline, { signal }), MetadataTable.open(timeline, signal, true), IndexDefinitions.load(storage, config, signal),
+    ]);
+    const { schema } = now;
     const isQuiet = timeline.writes.every(({ state }) => state === 'completed');
     const dropped = new Set<string>();
     for (const partition of isQuiet ? plan.partitions : []) {
@@ -216,7 +220,10 @@ function finish(context: WriteContext, { time, plan }: Task, startedAt: number):
       if (partition !== '' && groups.every(({ slices }) => slices.flatMap(namesOf).every((name) => removed.has(name)))) {dropped.add(partition);}
     }
     if (metadata) {
-      const changes = removalChanges(plan.files, dropped, metadata, statisticsFields(config, schema, definitions, settings), time);
+      const changes = [
+        ...removalChanges(plan.files, dropped, metadata, statisticsFields(config, schema, definitions, settings), time),
+        ...expressionRemovals(plan.files, definitions, metadata, time),
+      ];
       await new MetadataWriter(storage, config).commit(time, changes, metadata);
     }
     await new TimelineWriter(storage, config).complete(time, 'clean', nextInstant(config.zone, timeline.latestTime), encodeClean(time, startedAt, plan, dropped));

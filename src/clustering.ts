@@ -167,7 +167,7 @@ async function carryOut(context: WriteContext, transaction: Transaction, plan: u
   const layout = layoutOf(params.get(setting.layout));
   const format = new BaseFileFormat(settings.with(new Map([['hoodie.parquet.max.file.size', String(targetSize(settings))]])), schema);
   const reader = new GroupWriter(transaction, format, context.merge, statisticsFields(config, schema, definitions, settings));
-  const keepsKeys = snapshot.metadata?.has(MetadataPartition.recordIndex) === true;
+  const keepsKeys = config.writtenMetadataPartitions.includes(MetadataPartition.recordIndex);
   const files: WrittenFile[] = [];
   const added: AddedKeys[] = [];
   const replaced = new Map<string, string[]>();

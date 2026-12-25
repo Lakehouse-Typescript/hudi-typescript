@@ -7,6 +7,8 @@ import type { CompactOptions } from './compaction.js';
 import { writeNewTable } from './create-table.js';
 import type { CreateTableOptions } from './create-table.js';
 import { FileStorage } from './fs-storage.js';
+import { createIndex, dropIndex, listIndexes } from './indexes.js';
+import type { HudiIndex, IndexOptions } from './indexes.js';
 import { maintain } from './maintenance.js';
 import { openState } from './open.js';
 import type { OpenOptions } from './open.js';
@@ -115,6 +117,24 @@ export class HudiTable<RowType extends object = Row, WriteRow extends object = R
    */
   restore(to: TimeInput, options?: ServiceOptions): Promise<HudiTable<RowType, WriteRow>> {
     return this.write(options, (context) => restore(context, to, options));
+  }
+
+  /**
+   * Builds an index from the rows that are there. All later writes keep it up to date. Writers can go on in the meantime, and wait for the
+   * last part of it.
+   */
+  createIndex(options: IndexOptions<keyof WriteRow & string>): Promise<HudiTable<RowType, WriteRow>> {
+    return this.write(options, (context) => createIndex(context, options));
+  }
+
+  /** Deletes an index, which is given by the name that {@link indexes} has for it, or by its type. */
+  dropIndex(name: string, options?: ServiceOptions): Promise<HudiTable<RowType, WriteRow>> {
+    return this.write(options, (context) => dropIndex(context, name, options));
+  }
+
+  /** The indexes of the table. */
+  indexes({ signal }: { readonly signal?: AbortSignal | undefined } = {}): Promise<HudiIndex[]> {
+    return listIndexes(this._state.snapshot, signal);
   }
 
   /** Joins small files into bigger ones, and sorts rows by columns that filters use. */

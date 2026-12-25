@@ -183,13 +183,24 @@ export class SliceReader {
   }
 
   private async summarizeLog(file: LogFile, add: (slot: number, summary: ColumnSummary) => void): Promise<void> {
+    for await (const { columns } of this.stored(file)) {
+      for (const [slot, vector] of columns.entries()) {
+        if (vector) {add(slot, summarizeColumn(this.plan.columns[slot] as HudiField, vector));}
+      }
+    }
+  }
+
+  /** The rows of a file, whatever other files say about them. A column that some rows leave out is undefined. */
+  async* stored(file: BaseFile | LogFile): AsyncGenerator<{ readonly rows: number; readonly columns: readonly (ColumnVector | undefined)[] }, void, undefined> {
     const { storage, timeline, until, signal, columns } = this.plan;
+    if (file.kind === 'base') {
+      yield* this.readBase(file, columns, 'none');
+      return;
+    }
     for (const { block, instant } of await scanLogs(storage, [file], { timeline, until, signal })) {
       if (block.kind === 'delete') {continue;}
       const { rows, present } = await this.blockRows(block, await block.content(), instant, file.partition);
-      for (const [slot, field] of columns.entries()) {
-        if (rows.length > 0 && present?.[slot] !== false) {add(slot, summarizeColumn(field, rows.map((row) => row[slot])));}
-      }
+      if (rows.length > 0) {yield { rows: rows.length, columns: columns.map((_, slot) => present?.[slot] === false ? undefined : rows.map((row) => row[slot])) };}
     }
   }
 

@@ -67,7 +67,7 @@ export class BaseFileFormat {
       groupRows: groupRowLimit,
     };
     this.hasBloomFilter = config.metaFields
-      && (settings.flag('hoodie.parquet.bloom.filter.enabled', false) || config.metadataPartitions.includes(MetadataPartition.bloomFilters) || /BLOOM/iu.test(settings.get('hoodie.index.type') ?? ''));
+      && (settings.flag('hoodie.parquet.bloom.filter.enabled', false) || config.writtenMetadataPartitions.includes(MetadataPartition.bloomFilters) || /BLOOM/iu.test(settings.get('hoodie.index.type') ?? ''));
     this.recordName = schema.name ?? schemaName(config);
     this.storedText = printAvroSchema(this.stored, this.recordName);
     const vectors = vectorProperty(schema);

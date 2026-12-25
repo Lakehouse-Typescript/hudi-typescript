@@ -123,7 +123,8 @@ const dayMillis = 86_400_000;
 export function formatDate(days: number): string {
   const date = new Date(days * dayMillis);
   if (Number.isNaN(date.getTime())) {throw new HudiError('CORRUPT_DATA', `Date out of range: ${days}`);}
-  return date.toISOString().replace(/T.*$/u, '');
+  // JavaScript gives years beyond 9999 six digits, Java only as many as they need.
+  return date.toISOString().replace(/T.*$/u, '').replace(/^([+-])0{1,2}(?=\d{4})/u, '$1');
 }
 
 const datePattern = /^([+-]?\d{4,6})-(\d{2})-(\d{2})$/u;

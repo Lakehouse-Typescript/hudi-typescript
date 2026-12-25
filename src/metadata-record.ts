@@ -348,6 +348,11 @@ export function partitionStatsKey(partition: string, column: string): string {
   return hashedName(column) + hashedName(partitionName(partition));
 }
 
+/** @internal Key of a partition's statistics in an expression index, which has them next to those of files. */
+export function expressionPartitionKey(partition: string, column: string): string {
+  return hashedName(column) + hashedName('__partition_stat__') + hashedName(partitionName(partition));
+}
+
 /** @internal Key of a file's Bloom filter. */
 export function bloomFilterKey(partition: string, file: string): string {
   return hashedName(partitionName(partition)) + encodeBase64(md5(encodeUtf8(file)));

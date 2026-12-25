@@ -1,4 +1,4 @@
-import { corrupt } from './errors.js';
+import { corrupt, UnsupportedHudiFeatureError } from './errors.js';
 import { readIfExists } from './storage.js';
 import type { HudiStorage, WritableStorage } from './storage.js';
 import type { TableConfig } from './table-config.js';
@@ -18,6 +18,12 @@ export interface IndexDefinition {
   readonly sourceFields: readonly string[];
   readonly options: Readonly<Record<string, string>>;
   readonly version?: string | undefined;
+}
+
+/** @internal The column that a secondary or expression index is on. */
+export function indexedColumn({ name, sourceFields: [column, ...others] }: IndexDefinition): string {
+  if (column === undefined || others.length > 0) {throw new UnsupportedHudiFeatureError(`The index ${name} is on ${column === undefined ? 'no column' : 'several columns'}`);}
+  return column;
 }
 
 function parseDefinition(name: string, value: unknown): IndexDefinition {
@@ -44,6 +50,12 @@ export class IndexDefinitions {
   }
 
   get(name: string): IndexDefinition | undefined {return this.definitions.get(name);}
+
+  require(name: string): IndexDefinition {
+    const definition = this.get(name);
+    if (!definition) {throw corrupt(`The table has the index ${name}, but not what it is made from`);}
+    return definition;
+  }
 
   get names(): string[] {return [...this.definitions.keys()];}
 
