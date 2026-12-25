@@ -66,7 +66,9 @@ export class FileStorage implements HudiStorage {
     try {
       const file = await open(this.#path(key), 'r');
       try {
-        const size = (await file.stat()).size;
+        const info = await file.stat();
+        if (info.isDirectory()) {throw notFound(key);}
+        const { size } = info;
         const start = Math.min(range?.start ?? 0, size);
         const end = Math.min(range?.end ?? size, size);
         const bytes = new Uint8Array(Math.max(0, end - start));
@@ -83,6 +85,7 @@ export class FileStorage implements HudiStorage {
       }
     } catch (error) {
       signal?.throwIfAborted();
+      if (error instanceof HudiError) {throw error;}
       if (hasErrorCode(error, 'ENOENT', 'ENOTDIR', 'EISDIR')) {throw notFound(key, error);}
       throw ioFailure(error, key);
     }
