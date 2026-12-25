@@ -92,3 +92,26 @@ for (const type of ['copy-on-write', 'merge-on-read']) {
     }
   });
 }
+
+test('a failed write leaves none of its files, also when some of them arrive late', async () => {
+  const storage = new MemoryStorage();
+  const created = await createTable(storage, s.struct({ id: s.string(), part: s.string(), n: s.integer() }), { recordKey: 'id', partitionBy: 'part' });
+  const rows = (n) => Array.from({ length: 12 }, (_, index) => ({ id: String(index), part: `p${index}`, n }));
+  const table = await created.append(rows(1));
+  const filesNow = async () => (await Promise.all(rows(1).map(async ({ part }) => storage.list(part)))).flat().map(({ name }) => name).sort();
+  const before = await filesNow();
+  const replace = storage.replace.bind(storage);
+  let files = 0;
+  storage.replace = async (path, ...rest) => {
+    if (!path.endsWith('.parquet') || path.startsWith('.hoodie')) {return replace(path, ...rest);}
+    if (files++ === 0) {throw new Error('The disk is full');}
+    await new Promise((wake) => {setTimeout(wake, 20);});
+    return replace(path, ...rest);
+  };
+  await assert.rejects(table.upsert(rows(2)), /The disk is full/);
+  await new Promise((wake) => {setTimeout(wake, 100);});
+  assert.ok(files > 1 && files < 12, `${files} files`);
+  assert.deepEqual(await filesNow(), before);
+  storage.replace = replace;
+  assert.deepEqual((await (await table.upsert(rows(3).slice(0, 1))).read()).map(({ n }) => n).sort(), [...Array(11).fill(1), 3]);
+});
