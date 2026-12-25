@@ -33,6 +33,23 @@ const historyFiles = async (storage) => (await storage.list('.hoodie/.schema')).
 
 for (const type of ['copy-on-write', 'merge-on-read']) {
   describe(`columns of a ${type} table`, () => {
+    test('change inside of lists and maps', async () => {
+      const part = s.struct({ x: s.integer(), y: s.string() });
+      const nested = s.struct({ id: s.string(), list: s.array(part), map: s.map(part), ts: s.long() });
+      const value = (x) => ({ x, y: `v${x}` });
+      const table = await (await createTable(new MemoryStorage(), nested, { type, recordKey: 'id', orderingFields: 'ts' }))
+        .append([{ id: '1', list: [value(1), value(2)], map: new Map([['k', value(3)]]), ts: 1n }, { id: '2', list: [], map: new Map(), ts: 1n }]);
+      const renamed = await (await table.renameColumn('list.element.x', 'a')).renameColumn('map.value.y', 'b');
+      const first = { id: '1', list: [{ a: 1, y: 'v1' }, { a: 2, y: 'v2' }], map: new Map([['k', { x: 3, b: 'v3' }]]), ts: 1n };
+      assert.deepEqual(await renamed.read({ where: "id = '1'" }), [first]);
+      const written = await renamed.upsert([{ id: '2', list: [{ a: 9, y: 'n' }], map: new Map([['z', { x: 8, b: 'm' }]]), ts: 2n }]);
+      assert.deepEqual((await written.read()).sort((one, other) => one.id < other.id ? -1 : 1), [first, { id: '2', list: [{ a: 9, y: 'n' }], map: new Map([['z', { x: 8, b: 'm' }]]), ts: 2n }]);
+      const dropped = await (await written.dropColumn('list.element.y')).addColumns({ 'map.value.c': s.double().nullable() });
+      assert.deepEqual(await dropped.read({ where: "id = '1'" }), [{ id: '1', list: [{ a: 1 }, { a: 2 }], map: new Map([['k', { x: 3, b: 'v3', c: null }]]), ts: 1n }]);
+      const wider = await dropped.changeColumn('list.element.a', { type: s.long() });
+      assert.deepEqual((await wider.read({ where: "id = '1'" }))[0].list, [{ a: 1n }, { a: 2n }]);
+    });
+
     test('are added as null, in the place that is asked for', async () => {
       const { storage, table } = await filled({ type });
       const next = await table.addColumns({ tip: s.double().nullable(), fee: s.double().nullable().doc('in euros') }, { position: { after: 'city' } });

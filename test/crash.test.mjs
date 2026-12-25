@@ -72,9 +72,16 @@ for (const type of ['copy-on-write', 'merge-on-read']) {
             assert.ok(changes > 5);
             break;
           }
-          const left = await copy(storage);
+          let left = await copy(storage);
           const seen = await rowsOf(left);
           assert.ok(seen === before || seen === after, `change ${changes}: ${seen}`);
+          if (name === 'cluster' || name === 'upsert') {
+            // The next writer is killed as well, while it cleans up.
+            const next = mortal(left, changes * 5 % 17);
+            await Promise.race([next.death, openTable(next.storage).then((table) => table.append([]))]);
+            left = await copy(left);
+            assert.equal(await rowsOf(left), seen, `change ${changes} and ${changes * 5 % 17}`);
+          }
           // Later writers clean up and go on. A restore has to be finished first.
           let expected = seen;
           await (await openTable(left)).upsert([late]).catch(async (error) => {

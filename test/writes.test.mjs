@@ -66,6 +66,26 @@ for (const type of ['copy-on-write', 'merge-on-read']) {
       assert.deepEqual(await contents(table), ['a x 10', 'b x 2', 'c y 3', 'd y 4', 'e z 2']);
     });
 
+    test('a delete takes rows away whatever their ordering value is', async () => {
+      const ranked = s.struct({ id: s.string(), rank: s.integer() });
+      const table = await (await createTable(new MemoryStorage(), ranked, { type, recordKey: 'id', orderingFields: 'rank' }))
+        .append([{ id: 'a', rank: 5 }, { id: 'b', rank: 0 }, { id: 'c', rank: -3 }, { id: 'd', rank: 7 }]);
+      const next = await table.delete({ keys: ['a', 'b', 'c'] });
+      assert.deepEqual(await next.read(), [{ id: 'd', rank: 7 }]);
+      const again = await next.append([{ id: 'c', rank: -9 }]);
+      const lower = await again.upsert([{ id: 'c', rank: -10 }, { id: 'd', rank: 0 }]);
+      assert.deepEqual((await lower.read()).map(({ rank }) => rank).sort((x, y) => x - y), [-9, 7]);
+    });
+
+    test('a row that says it is deleted goes by its ordering value, unless that is zero', async () => {
+      const marked = s.struct({ id: s.string(), rank: s.integer().nullable(), _hoodie_is_deleted: s.boolean().nullable() });
+      const row = (id, rank, isDeleted = null) => ({ id, rank, _hoodie_is_deleted: isDeleted });
+      const table = await (await createTable(new MemoryStorage(), marked, { type, recordKey: 'id', orderingFields: 'rank' }))
+        .append(['a', 'b', 'c', 'd'].map((id) => row(id, 5)));
+      const next = await table.upsert([row('a', 9, true), row('b', 2, true), row('c', 0, true), row('d', null, true)]);
+      assert.deepEqual((await next.read()).map(({ id }) => id), ['b']);
+    });
+
     test('upsert without an ordering column takes the last row', async () => {
       const table = await (await filled({ orderingFields: undefined })).upsert([row('a', 'x', 10, 0n), row('a', 'x', 11, 0n)]);
       assert.deepEqual(await contents(table), ['a x 11', 'b x 2', 'c y 3', 'd y 4']);

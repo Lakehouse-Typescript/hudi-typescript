@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 import { createTable, InProcessLockProvider, MemoryStorage, openTable, s } from '../dist/index.js';
+import { decodeUtf8 } from '../dist/text.js';
 
 const schema = s.struct({ id: s.string(), city: s.string(), n: s.integer() });
 const row = (n, city = 'x') => ({ id: `k${String(n).padStart(4, '0')}`, city, n });
@@ -96,6 +97,24 @@ for (const type of ['copy-on-write', 'merge-on-read']) {
     });
   });
 }
+
+test('a savepoint keeps the log files of its own commit', async () => {
+  const [empty, storage] = await create({ type: 'merge-on-read', 'hoodie.clean.commits.retained': 1 });
+  const table = await (await (await empty.append(many(0, 5))).upsert([row(1, 'z'), row(2, 'z')])).savepoint();
+  // Other engines go by the names in it.
+  const named = decodeUtf8(await storage.read(storage.keys().find((key) => /_\d+\.savepoint$/u.test(key))));
+  assert.deepEqual(dataFiles(storage).filter((key) => !named.includes(key.slice(key.lastIndexOf('/') + 1))), []);
+  assert.ok(dataFiles(storage).some((key) => key.includes('.log.')));
+  const [point] = await table.savepoints();
+  let next = table;
+  for (let n = 0; n < 4; n++) {next = await (await next.upsert([row(n, 'w')])).compact();}
+  next = await next.clean({ retainVersions: 1 });
+  const cities = async (one) => (await one.read()).sort((x, y) => x.id < y.id ? -1 : 1).map(({ city }) => city);
+  const saved = await cities(table);
+  assert.equal(saved.filter((city) => city === 'z').length, 2);
+  assert.deepEqual(await cities(await next.asOf(point.instant)), saved);
+  assert.deepEqual(await cities(await next.restore(point.instant)), saved);
+});
 
 test('a restore that stops midway already reads as its target, and has to be finished', async () => {
   const lock = new InProcessLockProvider();

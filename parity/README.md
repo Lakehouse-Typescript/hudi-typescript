@@ -28,6 +28,7 @@ folder, and `MAVEN_MIRROR` for another source of the bundle.
 | `node parity/histories.mjs --repeats` | The same with many rows per key, written by this package and read by all. |
 | `node parity/kills.mjs` | Stops a writer after each single change to the storage. The table must read as before or as after the write, and the next writer must go on and clean up. `--spark 20` also hands every 20th table to Spark. |
 | `node parity/writers.mjs` | Lets several processes write to one table, kills them at random moments, and accounts for every write. |
+| `python -I parity/functions.py` | Prints what Spark makes of many values with each function of filters and expression indexes. The unit tests replay it from `test/fixtures/functions.json`. |
 | `node parity/speed.mjs` | Times this package and hudi-rs on the same rows. |
 
 `histories.mjs` and `kills.mjs` take `--from` and `--to`, the first and the
