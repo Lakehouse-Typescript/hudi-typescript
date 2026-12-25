@@ -69,16 +69,16 @@ export class TimelineWriter {
     }
   }
 
-  request(time: string, action: InstantAction, contents = new Uint8Array()): Promise<void> {
+  request(time: string, action: InstantAction, contents: Uint8Array = new Uint8Array()): Promise<void> {
     return this.create(`${time}.${action}.requested`, contents);
   }
 
-  start(time: string, action: InstantAction, contents = new Uint8Array()): Promise<void> {
+  start(time: string, action: InstantAction, contents: Uint8Array = new Uint8Array()): Promise<void> {
     return this.create(inflightName(time, action), contents);
   }
 
   /** Publishes the instant. `action` is what a completed one is called, such as `commit` for a compaction. */
-  complete(time: string, action: InstantAction, completionTime: string, contents = new Uint8Array()): Promise<void> {
+  complete(time: string, action: InstantAction, completionTime: string, contents: Uint8Array = new Uint8Array()): Promise<void> {
     return this.create(`${time}_${completionTime}.${action}`, contents);
   }
 

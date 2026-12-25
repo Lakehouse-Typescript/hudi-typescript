@@ -1,0 +1,70 @@
+import { corrupt } from './errors.js';
+import { readIfExists } from './storage.js';
+import type { HudiStorage, WritableStorage } from './storage.js';
+import type { TableConfig } from './table-config.js';
+import { encodeUtf8, isRecord, parseJson } from './text.js';
+
+/** @internal */
+export const INDEX_DEFINITIONS_KEY = 'hoodie.table.index.defs.path';
+/** @internal */
+export const INDEX_DEFINITIONS_FILE = '.hoodie/.index_defs/index.json';
+
+/** @internal What an index of the metadata table is made from. */
+export interface IndexDefinition {
+  /** The partition of the metadata table that holds it. */
+  readonly name: string;
+  readonly type: string;
+  readonly function: string;
+  readonly sourceFields: readonly string[];
+  readonly options: Readonly<Record<string, string>>;
+  readonly version?: string | undefined;
+}
+
+function parseDefinition(name: string, value: unknown): IndexDefinition {
+  if (!isRecord(value)) {throw corrupt(`The definition of the index ${name} is invalid`);}
+  const { indexType, indexFunction, sourceFields, indexOptions, version } = value;
+  return {
+    name, type: String(indexType ?? ''), function: String(indexFunction ?? ''),
+    sourceFields: Array.isArray(sourceFields) ? sourceFields.map(String) : [],
+    options: isRecord(indexOptions) ? Object.fromEntries(Object.entries(indexOptions).map(([key, item]) => [key, String(item)])) : {},
+    ...(typeof version === 'string' && { version }),
+  };
+}
+
+/** @internal The indexes of a table, as `index.json` lists them. */
+export class IndexDefinitions {
+  constructor(private readonly definitions: ReadonlyMap<string, IndexDefinition> = new Map()) {}
+
+  static async load(storage: HudiStorage, config: TableConfig, signal?: AbortSignal): Promise<IndexDefinitions> {
+    const bytes = await readIfExists(storage, definitionsPath(config), signal);
+    if (!bytes || bytes.length === 0) {return new IndexDefinitions();}
+    const root = parseJson(bytes);
+    const entries = isRecord(root) && isRecord(root.indexDefinitions) ? Object.entries(root.indexDefinitions) : [];
+    return new IndexDefinitions(new Map(entries.map(([name, value]) => [name, parseDefinition(name, value)])));
+  }
+
+  get(name: string): IndexDefinition | undefined {return this.definitions.get(name);}
+
+  get names(): string[] {return [...this.definitions.keys()];}
+
+  with(definition: IndexDefinition): IndexDefinitions {
+    return new IndexDefinitions(new Map([...this.definitions, [definition.name, definition]]));
+  }
+
+  without(name: string): IndexDefinitions {
+    return new IndexDefinitions(new Map([...this.definitions].filter(([key]) => key !== name)));
+  }
+
+  async save(storage: WritableStorage, config: TableConfig): Promise<void> {
+    const indexDefinitions = Object.fromEntries([...this.definitions].map(([key, { name, type, function: own, sourceFields, options, version }]) =>
+      [key, { indexName: name, indexType: type, indexFunction: own, sourceFields, indexOptions: options, ...(version !== undefined && { version }) }]));
+    await storage.replace(definitionsPath(config), encodeUtf8(JSON.stringify({ indexDefinitions }, undefined, 2)));
+  }
+}
+
+function definitionsPath(config: TableConfig): string {
+  const path = config.get(INDEX_DEFINITIONS_KEY)?.trim() || INDEX_DEFINITIONS_FILE;
+  const start = path.indexOf('.hoodie/');
+  // Older writers stored the full address.
+  return start > 0 ? path.slice(start) : path;
+}

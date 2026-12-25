@@ -1,7 +1,8 @@
 import { parquetFormat, parquetWriteByte, parquetWriteCompression, parquetWriteFile, parquetWriteFragments } from 'parquet-typescript/internal';
 import type { parquetTypes } from 'parquet-typescript/internal';
-import { compareUtf8 } from './bytes.js';
 import { invalid, UnsupportedHudiFeatureError } from './errors.js';
+import { comparator } from './ordering.js';
+import type { Compare } from './ordering.js';
 import type { ColumnVector } from './parquet-read.js';
 import { blobStruct, decimalWidth, vectorBytes } from './schema.js';
 import type { HudiField, HudiStruct, HudiType } from './schema.js';
@@ -123,7 +124,7 @@ function valueWriter(type: HudiType): Write | undefined {
 export interface ColumnSummary {
   readonly values: number;
   readonly nulls: number;
-  /** Bounds in the package's own form. Undefined without values, or when some value is not a number. */
+  /** Bounds in the package's own form, where NaN is the biggest number. Undefined without values. */
   readonly min: unknown;
   readonly max: unknown;
   readonly bytes: number;
@@ -146,28 +147,22 @@ interface Column {
   readonly schema: SchemaElement[];
   readonly properties: Readonly<Record<string, string>>;
   readonly write: Write | undefined;
-  readonly summary: { values: number; nulls: number; min: unknown; max: unknown; bytes: number; uncompressedBytes: number; ordered: boolean } | undefined;
+  readonly summary: { values: number; nulls: number; min: unknown; max: unknown; bytes: number; uncompressedBytes: number } | undefined;
 }
 
 type Chunk = ReturnType<typeof parquetWriteFragments.encodeColumnFragment>['group']['columns'][number];
 
 const ordered = new Set(['decimal', 'enum', 'fixed']);
 
-function smaller(left: unknown, right: unknown): boolean {
-  if (typeof left === 'string') {return compareUtf8(left, right as string) < 0;}
-  if (left instanceof Uint8Array) {return Buffer.compare(left, right as Uint8Array) < 0;}
-  return (left as number) < (right as number);
-}
-
-/** Bounds of long texts, which the encoder cuts short. */
-function exactBounds(values: ColumnVector): [unknown, unknown] {
+/** Bounds of values that the encoder keeps none of, or only the start. */
+function exactBounds(values: ColumnVector, compare: Compare): [unknown, unknown] {
   let min: unknown;
   let max: unknown;
   for (let row = 0; row < values.length; row++) {
     const value = values[row];
     if (value === null || value === undefined) {continue;}
-    if (min === undefined || smaller(value, min)) {min = value;}
-    if (max === undefined || smaller(max, value)) {max = value;}
+    if (min === undefined || compare(value, min) < 0) {min = value;}
+    if (max === undefined || compare(value, max) > 0) {max = value;}
   }
   return [min, max];
 }
@@ -204,7 +199,7 @@ export class ParquetFileWriter {
         field, schema: group('root', 'REQUIRED', [elements(name, nullable ? 'OPTIONAL' : 'REQUIRED', type)]),
         properties: !dictionary || distinct.has(name) ? { ...common, [`write.parquet.dict-encoding-enabled.column.${name}`]: 'false' } : common,
         write: valueWriter(type),
-        summary: simple ? { values: 0, nulls: 0, min: undefined, max: undefined, bytes: 0, uncompressedBytes: 0, ordered: true } : undefined,
+        summary: simple ? { values: 0, nulls: 0, min: undefined, max: undefined, bytes: 0, uncompressedBytes: 0 } : undefined,
       };
     });
     const [root, ...rest] = group(schema.name?.split('.').at(-1) ?? 'hoodie_record', 'REQUIRED', this.columns.map((column) => column.schema.slice(1)));
@@ -273,9 +268,7 @@ export class ParquetFileWriter {
     this.file.finish();
     const columns = new Map<string, ColumnSummary>();
     for (const { field, summary } of this.columns) {
-      if (!summary) {continue;}
-      const { ordered: known, min, max, ...rest } = summary;
-      columns.set(field.name, { ...rest, min: known ? min : undefined, max: known ? max : undefined });
+      if (summary) {columns.set(field.name, summary);}
     }
     return { bytes: this.output.getBytes(), rows: this.written, columns };
   }
@@ -302,16 +295,14 @@ function summarize(summary: NonNullable<Column['summary']>, type: HudiType, { me
   summary.nulls += nulls;
   summary.bytes += Number(meta.total_compressed_size);
   summary.uncompressedBytes += Number(meta.total_uncompressed_size);
-  if (nulls === rows || !summary.ordered) {return;}
-  if (statistics?.min_value === undefined || statistics.max_value === undefined) {
-    if (statistics?.nan_count) {summary.ordered = false; return;}
-  }
+  if (nulls === rows) {return;}
   const read = boundReader(type);
+  const compare = comparator(type);
   const [min, max] = statistics?.min_value === undefined || statistics.max_value === undefined
     || statistics.is_min_value_exact === false || statistics.is_max_value_exact === false
-    ? exactBounds(values) : [read(statistics.min_value), read(statistics.max_value)];
-  if (summary.min === undefined || smaller(min, summary.min)) {summary.min = min;}
-  if (summary.max === undefined || smaller(summary.max, max)) {summary.max = max;}
+    ? exactBounds(values, compare) : [read(statistics.min_value), read(statistics.max_value)];
+  if (summary.min === undefined || compare(min, summary.min) < 0) {summary.min = min;}
+  if (summary.max === undefined || compare(max, summary.max) > 0) {summary.max = max;}
 }
 
 /** @internal Codecs by the names that Hudi gives them. */

@@ -94,10 +94,10 @@ describe('Parquet files', () => {
     assert.equal(found.has('map'), false);
   });
 
-  test('a column with a value that is not a number has no bounds', async () => {
+  test('a value that is not a number is the biggest one, and stays out of the footer', async () => {
     const { bytes: file, columns: found } = write();
-    assert.equal(found.get('gaps').min, undefined);
-    assert.equal(found.get('gaps').max, undefined);
+    assert.equal(found.get('gaps').min, 0);
+    assert.equal(found.get('gaps').max, Number.NaN);
     const stored = await ParquetFile.open(bytesSource(file));
     assert.equal(stored.ranges(stored.groups[0])('gaps', 'double')?.min, undefined);
   });

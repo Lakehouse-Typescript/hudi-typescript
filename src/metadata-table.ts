@@ -16,6 +16,7 @@ import {
   secondaryPrefix, splitSecondaryKey,
 } from './metadata-record.js';
 import type { ColumnStats, FileInfo, MetadataRecord, RecordLocation, StatValue, StoredBloomFilter } from './metadata-record.js';
+import { comparator } from './ordering.js';
 import { mapParallel } from './parallel.js';
 import { storageSource } from './parquet-read.js';
 import { subStorage } from './sub-storage.js';
@@ -49,6 +50,8 @@ function compareSigned(left: Uint8Array, right: Uint8Array): number {
 /** Java's position of decimals in `ValueType`. */
 const decimalOrdinal = 10;
 
+const numbers = comparator('double');
+
 /** Orders two wrapped values the way Java orders what they stand for. Undefined where their types differ. */
 function compareStats(left: StatValue, right: StatValue, stats: ColumnStats): number | undefined {
   if (left.type !== right.type) {return undefined;}
@@ -59,7 +62,8 @@ function compareStats(left: StatValue, right: StatValue, stats: ColumnStats): nu
     return x < y ? -1 : x > y ? 1 : 0;
   }
   if (typeof a === 'object' || typeof b === 'object') {return undefined;}
-  return (a as number) < (b as number) ? -1 : (a as number) > (b as number) ? 1 : 0;
+  if (typeof a === 'number') {return numbers(a, b);}
+  return (a as bigint) < (b as bigint) ? -1 : (a as bigint) > (b as bigint) ? 1 : 0;
 }
 
 function pick(left: StatValue | null, right: StatValue | null, stats: ColumnStats, sign: 1 | -1): StatValue | null {
