@@ -126,6 +126,11 @@ export class Snapshot {
     return this.changes;
   }
 
+  /** Every data file there is, those of unfinished commits included. */
+  async files(signal?: AbortSignal): Promise<(BaseFile | LogFile)[]> {
+    return [...(await this.dataFiles(await this.partitions(signal), signal)).values()].flat();
+  }
+
   /** All file groups of some partitions, with every slice that still exists. */
   async fileGroups(partitions: readonly string[], signal?: AbortSignal): Promise<readonly FileGroup[]> {
     const { timeline, groups } = this;

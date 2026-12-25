@@ -3,6 +3,7 @@ import { parquetFooter, parquetReadChunks, parquetReadLayout, parquetSchema, var
 import type { parquetTypes } from 'parquet-typescript/internal';
 import { boundConverter } from './column-range.js';
 import { corrupt, HudiError, UnsupportedHudiFeatureError } from './errors.js';
+import type { ColumnSummary } from './parquet-write.js';
 import type { RangeOf, ValueRange } from './predicate.js';
 import { storedField } from './schema.js';
 import type { HudiField, HudiStruct, HudiType } from './schema.js';
@@ -360,6 +361,17 @@ export class ParquetFile {
       const chunk = chunks.find(({ meta_data: data }) => data?.path_in_schema.join('.') === column)?.meta_data;
       const element = chunk && leafOf(this.tree, chunk.path_in_schema);
       return element && chunk.statistics && chunkRange(element, chunk.statistics, group.rows, type);
+    };
+  }
+
+  /** What the footer says about one column of a row group. Undefined when it leaves out something. */
+  summary(group: RowGroupInfo, { name, type }: Pick<HudiField, 'name' | 'type'>): ColumnSummary | undefined {
+    const chunk = this.metadata.row_groups[group.index]?.columns.find(({ meta_data: data }) => data?.path_in_schema.join('.') === name)?.meta_data;
+    const range = chunk && this.ranges(group)(name, type);
+    if (!range) {return undefined;}
+    const { statistics, total_compressed_size: size, total_uncompressed_size: plainSize } = chunk;
+    return {
+      min: range.min, max: range.max, values: group.rows, nulls: Number(statistics?.null_count ?? 0n), bytes: Number(size), uncompressedBytes: Number(plainSize),
     };
   }
 

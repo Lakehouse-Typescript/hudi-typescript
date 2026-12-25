@@ -1,10 +1,10 @@
 import { corrupt, HudiError, UnsupportedHudiFeatureError } from './errors.js';
 import type { TimelineZone } from './instant.js';
-import { crc32, parseProperties } from './properties.js';
+import { crc32, formatProperties, parseProperties } from './properties.js';
 import { parseAvroSchema, withoutMetaFields } from './schema.js';
 import type { HudiStruct } from './schema.js';
 import { readIfExists } from './storage.js';
-import type { HudiStorage } from './storage.js';
+import type { HudiStorage, WritableStorage } from './storage.js';
 import { encodeUtf8 } from './text.js';
 
 export type HudiTableType = 'copy-on-write' | 'merge-on-read';
@@ -13,6 +13,11 @@ export type HudiTableType = 'copy-on-write' | 'merge-on-read';
 export const PROPERTIES_FILE = '.hoodie/hoodie.properties';
 /** @internal */
 export const PROPERTIES_BACKUP = '.hoodie/hoodie.properties.backup';
+
+/** @internal */
+export const METADATA_PARTITIONS_KEY = 'hoodie.table.metadata.partitions';
+/** @internal */
+export const METADATA_INFLIGHT_KEY = 'hoodie.table.metadata.partitions.inflight';
 
 const payloadPackage = 'org.apache.hudi.common.model.';
 const eventPayloads = new Set([
@@ -140,7 +145,17 @@ export class TableConfig {
 
   get cdcMode(): string {return (this.properties.get('hoodie.table.cdc.supplemental.logging.mode') ?? 'DATA_BEFORE_AFTER').toUpperCase();}
 
-  get metadataPartitions(): string[] {return list(this.properties.get('hoodie.table.metadata.partitions'));}
+  get metadataPartitions(): string[] {return list(this.properties.get(METADATA_PARTITIONS_KEY));}
+
+  /** Partitions of the metadata table that someone is building. */
+  get inflightMetadataPartitions(): string[] {return list(this.properties.get(METADATA_INFLIGHT_KEY));}
+
+  /** Undefined takes a setting away. */
+  with(changes: ReadonlyMap<string, string | undefined>): TableConfig {
+    const next = new Map(this.properties);
+    for (const [key, value] of changes) {if (value === undefined) {next.delete(key);} else {next.set(key, value);}}
+    return new TableConfig(next);
+  }
 
   get createSchema(): HudiStruct | undefined {
     const text = this.properties.get('hoodie.table.create.schema');
@@ -225,6 +240,13 @@ export async function readTableConfig(storage: HudiStorage, signal?: AbortSignal
   const present = await storage.stat(PROPERTIES_FILE, signal);
   if (present) {throw corrupt(`${storage.location}/${PROPERTIES_FILE} is incomplete`);}
   return undefined;
+}
+
+/** @internal Changes settings of a table. */
+export async function changeTableConfig(storage: WritableStorage, config: TableConfig, changes: ReadonlyMap<string, string | undefined>): Promise<TableConfig> {
+  const next = config.with(new Map([...changes, ['hoodie.table.checksum', tableChecksum(config.properties)]]));
+  await storage.replace(PROPERTIES_FILE, formatProperties(next.properties, 'Written by hudi-typescript'));
+  return next;
 }
 
 /** @internal */

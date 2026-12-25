@@ -1,4 +1,4 @@
-import { readIfExists } from './storage.js';
+import { readIfExists, removeFolder, walkFiles } from './storage.js';
 import type { WritableStorage } from './storage.js';
 import { decodeUtf8, encodeUtf8 } from './text.js';
 
@@ -26,19 +26,10 @@ export class Markers {
   }
 }
 
-async function walk(storage: WritableStorage, directory: string, prefix = ''): Promise<string[]> {
-  const files: string[] = [];
-  for (const { name, directory: isFolder } of await storage.list(prefix ? `${directory}/${prefix}` : directory)) {
-    const path = prefix ? `${prefix}/${name}` : name;
-    if (isFolder) {files.push(...await walk(storage, directory, path));} else {files.push(path);}
-  }
-  return files;
-}
-
 /** @internal The files that a write announced. Undefined when it left no list. */
 export async function readMarkers(storage: WritableStorage, instant: string): Promise<Marker[] | undefined> {
   const directory = folder(instant);
-  const files = await walk(storage, directory);
+  const files = await walkFiles(storage, directory);
   if (files.length === 0) {return undefined;}
   const listed = files.filter((name) => /^MARKERS\d+$/u.test(name));
   const names = files.filter((name) => name.includes('.marker.'));
@@ -53,8 +44,5 @@ export async function readMarkers(storage: WritableStorage, instant: string): Pr
 
 /** @internal */
 export async function removeMarkers(storage: WritableStorage, instant: string): Promise<void> {
-  try {
-    if (storage.removeDirectory) {await storage.removeDirectory(folder(instant)); return;}
-    for (const file of await walk(storage, folder(instant))) {await storage.remove(`${folder(instant)}/${file}`);}
-  } catch {/* Leftover markers do no harm: cleaning takes them away. */}
+  try {await removeFolder(storage, folder(instant));} catch {/* Leftover markers do no harm: cleaning takes them away. */}
 }

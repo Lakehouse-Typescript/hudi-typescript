@@ -1,4 +1,4 @@
-export type ProgressOperation = 'read' | 'write' | 'compact' | 'cluster' | 'clean' | 'archive';
+export type ProgressOperation = 'read' | 'write' | 'compact' | 'cluster' | 'clean' | 'archive' | 'restore' | 'index';
 
 export interface ProgressUpdate {
   readonly operation: ProgressOperation;

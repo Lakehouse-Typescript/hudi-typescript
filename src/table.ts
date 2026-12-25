@@ -13,6 +13,7 @@ import type { OpenOptions } from './open.js';
 import { append, deletePartitions, deleteRows, overwrite, update, upsert } from './operations.js';
 import type { AppendOptions, DeleteOptions, OverwriteOptions, UpdateOptions, UpsertOptions, WriteOptions } from './operations.js';
 import type { TimeInput } from './read-options.js';
+import { restore } from './restore.js';
 import { deleteSavepoint, listSavepoints, savepoint } from './savepoints.js';
 import type { HudiSavepoint, SavepointOptions } from './savepoints.js';
 import type { HudiRow, HudiWriteRow, Row } from './schema-builder.js';
@@ -106,6 +107,14 @@ export class HudiTable<RowType extends object = Row, WriteRow extends object = R
   /** Deletes a savepoint, which is given by its instant. Its files go with the next clean. */
   deleteSavepoint(instant: TimeInput, options?: ServiceOptions): Promise<HudiTable<RowType, WriteRow>> {
     return this.write(options, (context) => deleteSavepoint(context, instant, options));
+  }
+
+  /**
+   * Takes the table back to an earlier time, and every later commit with it. Give it an instant, such as that of a savepoint, or a
+   * time. The commits are gone for good, so `asOf` is the way to look at an earlier state.
+   */
+  restore(to: TimeInput, options?: ServiceOptions): Promise<HudiTable<RowType, WriteRow>> {
+    return this.write(options, (context) => restore(context, to, options));
   }
 
   /** Joins small files into bigger ones, and sorts rows by columns that filters use. */

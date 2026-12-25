@@ -94,6 +94,20 @@ export async function removeFiles(storage: WritableStorage, keys: readonly strin
   }
 }
 
+/** @internal All files in a folder and its subfolders, by their path in it. */
+export async function walkFiles(storage: HudiStorage, folder: string, signal?: AbortSignal, prefix = ''): Promise<string[]> {
+  const entries = await storage.list(joinKey(folder, prefix), signal);
+  const files = await mapParallel(entries, 16, async ({ name, directory }) =>
+    directory ? walkFiles(storage, folder, signal, joinKey(prefix, name)) : [joinKey(prefix, name)]);
+  return files.flat();
+}
+
+/** @internal Removes a folder with everything in it. */
+export async function removeFolder(storage: WritableStorage, folder: string, signal?: AbortSignal): Promise<void> {
+  if (storage.removeDirectory) {await storage.removeDirectory(folder, signal); return;}
+  await removeFiles(storage, (await walkFiles(storage, folder, signal)).map((file) => joinKey(folder, file)), signal);
+}
+
 /** @internal Joins key parts and skips empty ones. */
 export function joinKey(...parts: readonly string[]): string {
   return parts.filter((part) => part !== '').join('/');

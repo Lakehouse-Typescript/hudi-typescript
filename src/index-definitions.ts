@@ -47,6 +47,9 @@ export class IndexDefinitions {
 
   get names(): string[] {return [...this.definitions.keys()];}
 
+  /** Whether an index is made from the same things in both. */
+  same(other: IndexDefinitions, name: string): boolean {return JSON.stringify(this.get(name)) === JSON.stringify(other.get(name));}
+
   with(definition: IndexDefinition): IndexDefinitions {
     return new IndexDefinitions(new Map([...this.definitions, [definition.name, definition]]));
   }

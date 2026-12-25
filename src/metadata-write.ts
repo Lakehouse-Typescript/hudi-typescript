@@ -60,6 +60,19 @@ export function encodeIndexFile(entries: Iterable<HFileEntry>): Promise<Uint8Arr
   return writeHFile(entries, { compression: 'gzip', blockSize, fileInfo: new Map([['schema', encodeUtf8(metadataSchemaText)]]) });
 }
 
+/** Rows of a record index share one record for each file. */
+function* encodeRecords(rows: readonly (readonly [string, MetadataRecord])[]): Generator<HFileEntry> {
+  const encoded = new Map<MetadataRecord, Uint8Array>();
+  for (const [key, record] of rows) {
+    let value = encoded.get(record);
+    if (!value) {
+      value = encodeMetadata(record);
+      if (encoded.size < 4096) {encoded.set(record, value);}
+    }
+    yield { key, value };
+  }
+}
+
 /** @internal Settings of the metadata table that belongs to a table. */
 export function metadataProperties(table: TableConfig): Map<string, string> {
   const version = String(table.version);
@@ -108,24 +121,26 @@ export class MetadataWriter {
     await this.start(starts, new Set());
   }
 
-  /** Adds partitions. `used` are the instants that the metadata table has. */
+  /** Adds partitions. `used` are the instants that the metadata table has or had. */
   async start(starts: readonly IndexStart[], used: ReadonlySet<string>): Promise<void> {
     let index = 0;
-    for (const start of starts) {
+    for (const partition of new Set(starts.map((start) => start.partition))) {
       while (used.has(startInstant(index))) {index++;}
       const instant = startInstant(index++);
-      const { partition, records, groups, shardKey = (key) => key, dataPartition } = start;
-      const shards: [string, Uint8Array][][] = Array.from({ length: groups }, () => []);
-      for (const [key, record] of records) {(shards[shardOf(shardKey(key), groups)] as [string, Uint8Array][]).push([key, encodeMetadata(record)]);}
       await this.begin(instant);
       await markPartition(this.storage, partition, instant);
-      const stats = await mapParallel(shards, 8, async (rows, shard) => {
-        const fileId = groupId(shard, partition, dataPartition);
-        const name = baseFileName(fileId, token, instant, 'hfile');
-        const contents = await encodeIndexFile(rows.map(([key, value]) => ({ key, value })).sort((left, right) => compareUtf8(left.key, right.key)));
-        await this.storage.replace(`${partition}/${name}`, contents);
-        return { ...indexStat(partition, fileId, name, contents.length, rows.length), baseFile: name };
-      });
+      const stats: WriteStat[] = [];
+      for (const { records, groups, shardKey = (key: string) => key, dataPartition } of starts.filter((start) => start.partition === partition)) {
+        const shards: [string, MetadataRecord][][] = Array.from({ length: groups }, () => []);
+        for (const entry of records) {(shards[shardOf(shardKey(entry[0]), groups)] as [string, MetadataRecord][]).push(entry);}
+        stats.push(...await mapParallel(shards, 4, async (rows, shard) => {
+          const fileId = groupId(shard, partition, dataPartition);
+          const name = baseFileName(fileId, token, instant, 'hfile');
+          const contents = await encodeIndexFile(encodeRecords(rows.sort(([left], [right]) => compareUtf8(left, right))));
+          await this.storage.replace(`${partition}/${name}`, contents);
+          return { ...indexStat(partition, fileId, name, contents.length, rows.length), baseFile: name };
+        }));
+      }
       await this.finish(instant, new Map([[partition, stats]]));
     }
   }

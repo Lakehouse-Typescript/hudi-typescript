@@ -556,6 +556,10 @@ export class LanceFile {
     return () => undefined;
   }
 
+  summary(): undefined {
+    return undefined;
+  }
+
   /** Reads the wanted columns of one row group. Columns the file does not have get their default. */
   async readGroup(group: RowGroupInfo, wanted: readonly HudiField[], signal?: AbortSignal): Promise<ColumnVector[]> {
     signal?.throwIfAborted();

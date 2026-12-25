@@ -4,6 +4,7 @@ import { fileUri } from './file-uri.js';
 import { LanceFile } from './lance-file.js';
 import { ParquetFile, storageSource } from './parquet-read.js';
 import type { ColumnVector, RowGroupInfo } from './parquet-read.js';
+import type { ColumnSummary } from './parquet-write.js';
 import type { RangeOf } from './predicate.js';
 import type { HudiField, HudiStruct } from './schema.js';
 import type { HudiStorage } from './storage.js';
@@ -18,6 +19,8 @@ export interface StoredRows {
   property(key: string): string | undefined;
   /** What is known about the columns of a row group, by their names in the file. */
   ranges(group: RowGroupInfo): RangeOf;
+  /** What the file says about one of its columns in a row group. Undefined when it leaves out something. */
+  summary(group: RowGroupInfo, field: HudiField): ColumnSummary | undefined;
   readGroup(group: RowGroupInfo, wanted: readonly HudiField[], signal?: AbortSignal): Promise<ColumnVector[]>;
 }
 

@@ -1,4 +1,5 @@
 import { nextInstant, sleep } from './clock.js';
+import { requestedDetails } from './commit-metadata.js';
 import type { CommitMetadata, WriteStat } from './commit-metadata.js';
 import { checkConflicts } from './conflicts.js';
 import { schemaName } from './create-table.js';
@@ -7,7 +8,7 @@ import { HudiCommitConflictError, HudiError, UnsupportedHudiFeatureError } from 
 import { Heartbeat } from './heartbeat.js';
 import { IndexDefinitions } from './index-definitions.js';
 import { checkIndexes, indexChanges, statisticsFields, withSchema } from './index-update.js';
-import type { InstantAction } from './instant.js';
+import type { InstantAction, StoredInstant } from './instant.js';
 import { acquireLock } from './locks.js';
 import type { HudiLock } from './locks.js';
 import { Markers, removeMarkers } from './markers.js';
@@ -27,6 +28,7 @@ import type { WritableStorage } from './storage.js';
 import { checkReadable, noTable, readTableConfig } from './table-config.js';
 import type { TableConfig } from './table-config.js';
 import { SCHEMA_KEY } from './table-schema.js';
+import { isRecord } from './text.js';
 import { encodeCommit, noCommitDetails, TimelineWriter } from './timeline-write.js';
 import { loadTimeline } from './timeline.js';
 import type { Timeline } from './timeline.js';
@@ -44,12 +46,26 @@ export function checkWritable(config: TableConfig, location: string): void {
   checkIndexes(config);
 }
 
+/** @internal A restore that began and did not come to its end. */
+export function pendingRestore(timeline: Timeline): StoredInstant | undefined {
+  return timeline.of('restore').find(({ state }) => state !== 'completed');
+}
+
 /** @internal The table as a writer finds it under the lock. */
-export async function openForWrite(storage: WritableStorage, given: ReadonlyMap<string, string>, signal?: AbortSignal): Promise<{ timeline: Timeline; settings: Settings }> {
+export async function openForWrite(
+  storage: WritableStorage, given: ReadonlyMap<string, string>, signal?: AbortSignal, restores = false,
+): Promise<{ timeline: Timeline; settings: Settings }> {
   const config = await readTableConfig(storage, signal);
   if (!config) {throw noTable(storage.location);}
   checkWritable(config, storage.location);
-  return { timeline: await loadTimeline(storage, config, signal), settings: new Settings(config, given) };
+  const timeline = await loadTimeline(storage, config, signal);
+  const pending = restores ? undefined : pendingRestore(timeline);
+  if (pending) {
+    const plan = await requestedDetails(timeline, pending, signal).catch(() => undefined);
+    const target = isRecord(plan) && typeof plan.savepointToRestoreTimestamp === 'string' ? plan.savepointToRestoreTimestamp : undefined;
+    throw new HudiError('INVALID_OPERATION', `A restore of ${storage.location} did not finish. Run ${target === undefined ? 'it' : `restore('${target}')`} again`);
+  }
+  return { timeline, settings: new Settings(config, given) };
 }
 
 /** @internal */
@@ -127,15 +143,17 @@ export interface Opened {
 }
 
 /** @internal Does something under the table's lock, after cleaning up behind writers that are gone. */
-export async function enter<Result>(context: WriteContext, task: (opened: Opened) => Promise<Result>): Promise<Result> {
+export async function enter<Result>(
+  context: WriteContext, task: (opened: Opened) => Promise<Result>, { restores = false }: { readonly restores?: boolean } = {},
+): Promise<Result> {
   const { signal, given } = context;
   const storage = requireWritable(context.storage);
   const known = await readTableConfig(storage, signal);
   if (!known) {throw noTable(storage.location);}
   checkWritable(known, storage.location);
   return withLock(context, new Settings(known, given), async () => {
-    const { timeline, settings } = await openForWrite(storage, given, signal);
-    const isChanged = await rollbackFailedWrites(timeline, storage, settings, signal);
+    const { timeline, settings } = await openForWrite(storage, given, signal, restores);
+    const isChanged = !pendingRestore(timeline) && await rollbackFailedWrites(timeline, storage, settings, signal);
     return task({ storage, settings, timeline: isChanged ? await loadTimeline(storage, timeline.config, signal) : timeline });
   });
 }
@@ -217,11 +235,16 @@ export async function publish(context: WriteContext, transaction: Transaction, d
     if (own?.state !== 'inflight' || isTargeted || heartbeat.isExpired) {
       throw new HudiCommitConflictError(`Another writer took commit ${instant} for a failed one and rolled it back`);
     }
-    const [now, metadata] = await Promise.all([Snapshot.at(timeline, { metadata: false, signal }), MetadataTable.open(timeline, signal)]);
+    const [now, metadata, known] = await Promise.all([
+      Snapshot.at(timeline, { metadata: false, signal }), MetadataTable.open(timeline, signal), IndexDefinitions.load(storage, config, signal),
+    ]);
     await check(now);
+    if (config.metadataPartitions.some((name) => !transaction.config.metadataPartitions.includes(name) || !known.same(transaction.definitions, name))) {
+      throw new HudiCommitConflictError(`The table got a new index while commit ${instant} was being written. Nothing of ${instant} is visible`);
+    }
     const schema = draft.schema ?? snapshot.schema;
     if (metadata) {
-      let definitions = await IndexDefinitions.load(storage, config, signal);
+      let definitions = known;
       if (draft.schema) {
         definitions = withSchema(definitions, config, snapshot.schema, draft.schema, settings);
         if (definitions.names.length > 0) {await definitions.save(storage, config);}

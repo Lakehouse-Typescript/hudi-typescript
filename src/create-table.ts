@@ -17,7 +17,7 @@ import { isMetaField, nestedField, printAvroSchema } from './schema.js';
 import type { HudiStruct } from './schema.js';
 import { Settings, takeSettings } from './settings.js';
 import type { HudiSettings } from './settings.js';
-import { requireWritable } from './storage.js';
+import { removeFolder, requireWritable } from './storage.js';
 import type { HudiStorage, WritableStorage } from './storage.js';
 import { COMMIT_TIME_STRATEGY, EVENT_TIME_STRATEGY, PROPERTIES_FILE, readTableConfig, TableConfig, tableChecksum } from './table-config.js';
 import type { HudiTableType } from './table-config.js';
@@ -223,7 +223,7 @@ async function removeRemains(storage: WritableStorage): Promise<void> {
     const found = (await storage.list(folder)).find(({ name, directory }) => !directory && /^\d{14,17}[._]/u.test(name));
     if (found) {throw new HudiError('INVALID_OPERATION', `${storage.location} has commits of a table whose hoodie.properties is missing`);}
   }
-  if (storage.removeDirectory) {await storage.removeDirectory(METADATA_FOLDER);}
+  await removeFolder(storage, METADATA_FOLDER);
 }
 
 const exists = (location: string): HudiError<'TABLE_ALREADY_EXISTS'> => new HudiError('TABLE_ALREADY_EXISTS', `There is already a Hudi table at ${location}`);

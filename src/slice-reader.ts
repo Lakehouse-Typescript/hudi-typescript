@@ -1,8 +1,9 @@
 import { BinaryReader, compileRecordDecoder } from './avro-binary.js';
 import { openBaseFile } from './base-file.js';
 import type { StoredRows } from './base-file.js';
+import { joinSummaries, summarizeColumn } from './column-stats.js';
 import { corrupt, UnsupportedHudiFeatureError } from './errors.js';
-import type { BaseFile } from './file-names.js';
+import type { BaseFile, LogFile } from './file-names.js';
 import type { FileSlice } from './file-view.js';
 import { readHFileBytes } from './hfile.js';
 import { blockSchema, decodeAvroRows, decodeDeletes, Header } from './log-format.js';
@@ -14,6 +15,7 @@ import { columnPath, valueAt } from './ordering.js';
 import type { ColumnPath } from './ordering.js';
 import { bytesSource, constantVector, ParquetFile } from './parquet-read.js';
 import type { ColumnVector, RowGroupInfo } from './parquet-read.js';
+import type { ColumnSummary } from './parquet-write.js';
 import { partitionValues } from './partition-path.js';
 import type { Condition, RangeOf } from './predicate.js';
 import { decodePositions } from './roaring-bitmap.js';
@@ -59,6 +61,7 @@ export interface SlicePlan {
 }
 
 const logOnlyBatch = 1 << 15;
+const noValues: ColumnSummary = { min: undefined, max: undefined, values: 0, nulls: 0, bytes: 0, uncompressedBytes: 0 };
 /** Only some writers add the column, and the table's schema does not say whether they did. */
 const operationField: HudiField = { name: OPERATION_FIELD, type: 'string', nullable: true, default: null };
 
@@ -137,6 +140,56 @@ export class SliceReader {
       const batch = { rows, columns: columns.length === width ? columns : columns.slice(0, width) };
       const kept = matches ? selectRows(batch, matches(batch.columns)) : batch;
       if (kept.rows > 0) {yield kept;}
+    }
+  }
+
+  /**
+   * What a file holds in the plan's columns, whatever other files say about its rows. Undefined stands for a column that a log file
+   * leaves out, which is every column if it only has deletes.
+   */
+  async summarize(file: BaseFile | LogFile): Promise<(ColumnSummary | undefined)[]> {
+    const { columns } = this.plan;
+    const summaries: (ColumnSummary | undefined)[] = file.kind === 'base' ? columns.map(() => noValues) : Array(columns.length).fill(undefined);
+    const add = (slot: number, summary: ColumnSummary): void => {
+      const known = summaries[slot];
+      summaries[slot] = known ? joinSummaries(columns[slot] as HudiField, known, summary) : summary;
+    };
+    if (file.kind === 'base') {await this.summarizeBase(file, add);} else {await this.summarizeLog(file, add);}
+    return summaries;
+  }
+
+  private async summarizeBase(base: BaseFile, add: (slot: number, summary: ColumnSummary) => void): Promise<void> {
+    const { storage, signal, columns } = this.plan;
+    const file = await openBaseFile(storage, base, { signal });
+    const fields = await this.aligned(columns, file.schema, base.instant);
+    const folder = new Map(this.folderColumns(base.partition, fields, file.schema));
+    for (const group of file.groups) {
+      if (group.rows === 0) {continue;}
+      const unknown: number[] = [];
+      for (const [slot, field] of fields.entries()) {
+        const own = storedField(file.schema, field);
+        if (own) {
+          const summary = file.summary(group, { ...field, name: own.name });
+          if (summary) {add(slot, summary);} else {unknown.push(slot);}
+          continue;
+        }
+        const value = folder.has(slot) ? folder.get(slot) : defaultValue(field.default, field.type);
+        add(slot, value === null || value === undefined ? { ...noValues, values: group.rows, nulls: group.rows } : { ...noValues, min: value, max: value, values: group.rows });
+      }
+      if (unknown.length === 0) {continue;}
+      const vectors = await file.readGroup(group, unknown.map((slot) => fields[slot] as HudiField), signal);
+      for (const [index, slot] of unknown.entries()) {add(slot, summarizeColumn(columns[slot] as HudiField, vectors[index] as ColumnVector));}
+    }
+  }
+
+  private async summarizeLog(file: LogFile, add: (slot: number, summary: ColumnSummary) => void): Promise<void> {
+    const { storage, timeline, until, signal, columns } = this.plan;
+    for (const { block, instant } of await scanLogs(storage, [file], { timeline, until, signal })) {
+      if (block.kind === 'delete') {continue;}
+      const { rows, present } = await this.blockRows(block, await block.content(), instant, file.partition);
+      for (const [slot, field] of columns.entries()) {
+        if (rows.length > 0 && present?.[slot] !== false) {add(slot, summarizeColumn(field, rows.map((row) => row[slot])));}
+      }
     }
   }
 

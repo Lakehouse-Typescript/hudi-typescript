@@ -92,15 +92,20 @@ export class BaseFileFormat {
 
   create(partition: string, fileId: string, instant: string, token: string, first: { readonly columns: readonly ColumnVector[]; readonly rows: number }): BaseFileBuilder {
     const { settings, stored, options, footer } = this;
-    const type = (settings.get('hoodie.bloom.index.filter.type') ?? 'DYNAMIC_V0').toUpperCase();
-    if (type !== 'DYNAMIC_V0' && type !== 'SIMPLE') {throw invalid(`hoodie.bloom.index.filter.type=${type} is not a type of Bloom filter`);}
-    const bloom = this.hasBloomFilter ? createBloomFilter(
-      settings.number('hoodie.index.bloom.num_entries', 60_000, 1), settings.number('hoodie.index.bloom.fpp', 0.000000001),
-      settings.number('hoodie.bloom.index.filter.dynamic.max.entries', 100_000, 1), type,
-    ) : undefined;
+    const bloom = this.hasBloomFilter ? keyFilter(settings) : undefined;
     const writer = new ParquetFileWriter(stored, { ...options, groupRows: this.groupRows(first.columns, first.rows) });
     return new BaseFileBuilder(writer, footer, partition, baseFileName(fileId, token, instant), instant, `${instant}_${token.split('-')[0] as string}_`, settings.config.metaFields, bloom);
   }
+}
+
+/** @internal An empty Bloom filter for the keys of a file. */
+export function keyFilter(settings: Settings): BloomFilter {
+  const type = (settings.get('hoodie.bloom.index.filter.type') ?? 'DYNAMIC_V0').toUpperCase();
+  if (type !== 'DYNAMIC_V0' && type !== 'SIMPLE') {throw invalid(`hoodie.bloom.index.filter.type=${type} is not a type of Bloom filter`);}
+  return createBloomFilter(
+    settings.number('hoodie.index.bloom.num_entries', 60_000, 1), settings.number('hoodie.index.bloom.fpp', 0.000000001),
+    settings.number('hoodie.bloom.index.filter.dynamic.max.entries', 100_000, 1), type,
+  );
 }
 
 function roughSize(value: unknown): number {

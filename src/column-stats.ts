@@ -102,18 +102,19 @@ export function droppedStats(file: string, column: string): ColumnStats {
   return { file, column, min: null, max: null, values: 0, nulls: 0, size: 0, plainSize: 0, deleted: true, tight: false };
 }
 
-/** @internal What rows hold in a column. For log files, whose columns have no footer. */
-export function summarizeColumn({ type }: HudiField, values: ColumnVector, rows: ArrayLike<number>): ColumnSummary {
+/** @internal What some or all rows hold in a column. For log files, whose columns have no footer. */
+export function summarizeColumn({ type }: HudiField, values: ColumnVector, rows?: ArrayLike<number>): ColumnSummary {
   const compare = comparator(type);
+  const count = rows ? rows.length : values.length;
   let [min, max]: [unknown, unknown] = [undefined, undefined];
   let nulls = 0;
-  for (let index = 0; index < rows.length; index++) {
-    const value = values[rows[index] as number];
+  for (let index = 0; index < count; index++) {
+    const value = values[rows ? rows[index] as number : index];
     if (value === null || value === undefined) {nulls++; continue;}
     if (min === undefined || compare(value, min) < 0) {min = value;}
     if (max === undefined || compare(value, max) > 0) {max = value;}
   }
-  return { min, max, nulls, values: rows.length, bytes: 0, uncompressedBytes: 0 };
+  return { min, max, nulls, values: count, bytes: 0, uncompressedBytes: 0 };
 }
 
 /** @internal What the columns of two sets of rows hold together. */
