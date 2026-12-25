@@ -2,9 +2,10 @@
 
 usage: python spark_answers.py CORPUS_DIR JARS SHARD SHARDS [ID_PART]
 JARS is the Hudi Spark bundle, with the Lance Spark bundle behind a comma for tables with Lance files.
-For each table: CORPUS_DIR/answers/<id>/{schema.json,snapshot.jsonl,read_optimized.jsonl,error.txt}
+For each table: CORPUS_DIR/answers/<id>/{schema.json,snapshot.jsonl,read_optimized.jsonl,error.txt}, and for some of its
+commits CORPUS_DIR/times/<id>/{asof_<instant>,inc_<from>_<to>}.jsonl, where 000 is the start of the timeline
 """
-import json, os, sys, time
+import json, os, re, sys, time
 from pyspark.sql import SparkSession
 
 corpus, jar, shard, shards = os.path.abspath(sys.argv[1]), sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
@@ -21,19 +22,39 @@ OPTIONS = {'timestampFormat': "yyyy-MM-dd'T'HH:mm:ss.SSSSSS'Z'", 'timestampNTZFo
            'dateFormat': 'yyyy-MM-dd', 'ignoreNullFields': 'false'}
 
 
-def record(table, query, target):
+BEGIN, END = 'hoodie.datasource.read.begin.instanttime', 'hoodie.datasource.read.end.instanttime'
+
+
+def record(table, file, options):
     from pyspark.sql.functions import struct, to_json, col
     path = os.path.join(corpus, table['path'])
     # Without this option Spark reads renamed columns as null.
     evolved = os.path.isdir(os.path.join(path, '.hoodie', '.schema'))
-    frame = (spark.read.format('hudi').option('hoodie.datasource.query.type', query)
-             .option('hoodie.schema.on.read.enable', str(evolved).lower()).load(path))
-    if query == 'snapshot':
-        open(os.path.join(target, 'schema.json'), 'w').write(json.dumps(json.loads(frame.schema.json()), indent=1))
+    frame = spark.read.format('hudi').options(**options).option('hoodie.schema.on.read.enable', str(evolved).lower()).load(path)
+    if file.endswith('snapshot.jsonl'):
+        open(os.path.join(os.path.dirname(file), 'schema.json'), 'w').write(json.dumps(json.loads(frame.schema.json()), indent=1))
     rows = [r[0] for r in frame.select(to_json(struct(*[col('`' + c.replace('`', '``') + '`') for c in frame.columns]), OPTIONS)).collect()]
     rows.sort()
-    open(os.path.join(target, query + '.jsonl'), 'w', encoding='utf-8').write(''.join(r + '\n' for r in rows))
+    open(file, 'w', encoding='utf-8').write(''.join(r + '\n' for r in rows))
     return len(rows)
+
+
+def times(table):
+    """Earlier states and ranges of commits to read, by the name of their file."""
+    home = os.path.join(corpus, table['path'], '.hoodie')
+    folder = os.path.join(home, 'timeline') if table['version'] >= 8 else home
+    names = os.listdir(folder) if os.path.isdir(folder) else []
+    found = [re.fullmatch(r'(\d{14,17})(?:_(\d{14,17}))?\.(?:commit|deltacommit|replacecommit)', name) for name in names]
+    done = sorted((one[1], one[2] or one[1]) for one in found if one)
+    few = done[:-1] if len(done) <= 5 else [done[0], done[len(done) // 3], done[2 * len(done) // 3], done[-2]]
+    reads = {f'asof_{instant}': {'as.of.instant': instant} for instant, _ in few}
+    if done and 'hoodie.populate.meta.fields=false' not in open(os.path.join(home, 'hoodie.properties')).read():
+        ends = sorted(end for _, end in done)
+        ranges = [('000', '')] + ([(ends[0], ''), ('000', ends[0])] if len(ends) > 1 else [])
+        ranges += [(ends[0], ends[-2]), (ends[-2], '')] if len(ends) > 2 else []
+        for start, end in ranges:
+            reads[f'inc_{start}_{end}'] = {'hoodie.datasource.query.type': 'incremental', BEGIN: start, **({END: end} if end else {})}
+    return reads
 
 
 for table in [t for t in json.load(open(os.path.join(corpus, 'index.json'))) if only in t['id']][shard::shards]:
@@ -42,9 +63,15 @@ for table in [t for t in json.load(open(os.path.join(corpus, 'index.json'))) if 
     started, notes, errors = time.time(), [], []
     for query in ['snapshot'] + (['read_optimized'] if table['type'] == 'MERGE_ON_READ' else []):
         try:
-            notes.append(f'{query}={record(table, query, target)}')
+            notes.append(f"{query}={record(table, os.path.join(target, query + '.jsonl'), {'hoodie.datasource.query.type': query})}")
         except Exception as error:
             errors.append(query + ': ' + str(error)[:1500])
     if errors:
         open(os.path.join(target, 'error.txt'), 'w').write('\n'.join(errors))
+    os.makedirs(os.path.join(corpus, 'times', table['id']), exist_ok=True)
+    for name, options in times(table).items():
+        try:
+            record(table, os.path.join(corpus, 'times', table['id'], name + '.jsonl'), options)
+        except Exception:
+            notes.append(name + ' failed')
     print(table['id'], 'v%d' % table['version'], *notes, 'ERROR ' + errors[0].replace('\n', ' ')[:160] if errors else '', f'{time.time() - started:.1f}s', flush=True)

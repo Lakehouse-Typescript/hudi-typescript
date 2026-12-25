@@ -141,6 +141,7 @@ async function run(seed) {
 
   const recoverWithSpark = async (storage, wanted) => {
     const path = storage.location;
+    rmSync(path, { recursive: true, force: true });
     for (const key of storage.keys()) {
       mkdirSync(dirname(`${path}/${key}`), { recursive: true });
       writeFileSync(`${path}/${key}`, await storage.read(key));
