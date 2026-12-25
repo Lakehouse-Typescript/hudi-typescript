@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 import { createTable, MemoryStorage, s } from '../dist/index.js';
 
-const numbers = { integer: [-2147483648, -10, -9, 0, 7, 10, 90, 2147483647], long: [-(2n ** 60n), -10n, -9n, 0n, 7n, 10n, 90n, 2n ** 60n], float: [-1e10, -2.5, 0, 0.1, 7, 10, 1e10], double: [-1e10, -2.5, 0, 0.1, 7, 10, 1e10] };
+const numbers = { integer: [-2147483648, -10, -9, 0, 7, 10, 90, 2147483647], long: [-(2n ** 60n), -10n, -9n, 0n, 7n, 10n, 90n, 2n ** 60n], float: [-1e10, -2.5, 0, 0.1, 7, 10, 1e10, 2, 5], double: [-1e10, -2.5, 0, 0.1, 7, 10, 1e10, 2, 5] };
 const changes = [
   ['integer', s.long()], ['integer', s.float()], ['integer', s.double()], ['integer', s.decimal(12, 2)], ['integer', s.string()],
   ['long', s.float()], ['long', s.double()], ['long', s.decimal(38, 2)], ['long', s.string()],
