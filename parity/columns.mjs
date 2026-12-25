@@ -79,9 +79,13 @@ class History {
   change(engine) {
     const free = this.columns.filter(({ isFixed }) => !isFixed);
     const one = this.pick(free);
-    // Files from before a change keep whole numbers, whose text has no fraction, and Spark takes no decimals here.
-    const targets = Object.entries(one ? kinds[one.kind].to : {}).filter(([to]) => !(to === 'string' && one.wasWhole) && !(to === 'decimal' && engine === 'spark'));
-    const options = ['add', ...free.length > 2 ? ['drop'] : [], ...one ? ['rename'] : [], ...targets.length > 0 ? ['type', 'type', 'type'] : [], ...one && engine === 'own' ? ['move'] : []];
+    // Spark forgets the id of the newest column once that is dropped, gives it to a column of its own, and then fails to read older logs.
+    const isNewest = one && Number(one.slot.slice(1)) === Math.max(...free.map(({ slot }) => Number(slot.slice(1))));
+    // Files from before a change keep whole numbers, whose text has no fraction. Spark takes no decimals here, and fails to write after it
+    // made text of dates.
+    const sparkFails = (to) => engine === 'spark' && (to === 'decimal' || one.kind === 'date');
+    const targets = Object.entries(one ? kinds[one.kind].to : {}).filter(([to]) => !(to === 'string' && one.wasWhole) && !sparkFails(to));
+    const options = ['add', ...free.length > 2 && !isNewest ? ['drop'] : [], ...one ? ['rename'] : [], ...targets.length > 0 ? ['type', 'type', 'type'] : [], ...one && engine === 'own' ? ['move'] : []];
     switch (this.pick(options)) {
       case 'add': {
         const column = this.column(this.pick(Object.keys(kinds)));
