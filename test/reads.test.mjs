@@ -234,3 +234,30 @@ for (const type of ['copy-on-write', 'merge-on-read']) {
     });
   });
 }
+
+test('a positional merge can skip the record key unless the scan needs it', async () => {
+  let bytes = 0;
+  const storage = new class extends MemoryStorage {
+    async read(key, ...args) {
+      const data = await super.read(key, ...args);
+      if (key.endsWith('.parquet') && !key.startsWith('.hoodie/')) {bytes += data.length;}
+      return data;
+    }
+  }();
+  // Keep the key column large enough for separate range reads.
+  const trip = (n, fare = n, ts = 2) => ({ id: `${'x'.repeat(200)}-${n}`, fare, ts });
+  const fields = s.struct({ id: s.string(), fare: s.integer(), ts: s.integer() });
+  const table = await createTable(storage, fields, { type: 'merge-on-read', recordKey: 'id', orderingFields: 'ts' });
+  const first = await table.append(Array.from({ length: 5000 }, (_, n) => trip(n)), { 'hoodie.parquet.compression.codec': 'uncompressed' });
+  const changed = await first.upsert([trip(2, 99, 3), trip(3, 88, 1)]);
+  bytes = 0;
+  const fares = await changed.read({ columns: ['fare'] });
+  const projected = bytes;
+  assert.deepEqual(fares.slice(1, 4), [{ fare: 1 }, { fare: 99 }, { fare: 3 }]);
+  bytes = 0;
+  const keyed = await changed.read({ columns: ['fare', '_hoodie_record_key'] });
+  assert.ok(bytes > projected);
+  assert.deepEqual(keyed[2], { fare: 99, _hoodie_record_key: trip(2).id });
+  const mixed = await changed.upsert([trip(4, 42, 4)], { 'hoodie.write.record.positions': false });
+  assert.deepEqual((await mixed.read({ columns: ['fare'] })).slice(2, 5), [{ fare: 99 }, { fare: 3 }, { fare: 42 }]);
+});

@@ -13,7 +13,7 @@ import type { KeyDelete, RowPositions } from './log-write.js';
 import { encodeDataBlocks, encodeDeleteBlock, joinBlocks } from './log-write.js';
 import { columnPath, valueAt } from './ordering.js';
 import { constantVector, ParquetFile } from './parquet-read.js';
-import type { ColumnVector } from './parquet-read.js';
+import type { ColumnVector, PageRange, RowGroupInfo } from './parquet-read.js';
 import type { ColumnSummary } from './parquet-write.js';
 import type { ReaderOptions, RowMerge } from './scan.js';
 import { sliceReader } from './scan.js';
@@ -202,6 +202,12 @@ function inPlace<Item extends Placed>(items: Item[], base: BaseFile | undefined,
   return { items, positions: { baseInstant: base.instant, positions: items.map(({ place }) => place) } };
 }
 
+interface OriginalGroup {
+  readonly file: ParquetFile;
+  readonly group: RowGroupInfo;
+  readonly pages: readonly PageRange[];
+}
+
 /** @internal Writes changes to file groups that are there already. */
 export class GroupWriter {
   /** All columns of a file. */
@@ -247,7 +253,7 @@ export class GroupWriter {
   /** The rows that an edit has to go through, with what it does to them. Row groups without a change go into the new file as they are, where that is possible. */
   private async* edited(
     slice: FileSlice, edit: (batch: StoredBatch) => Edits, builder: BaseFileBuilder, { columns: names = [], among, touches }: Probe,
-  ): AsyncGenerator<{ readonly batch: StoredBatch; readonly edits: Edits }, void, undefined> {
+  ): AsyncGenerator<{ readonly batch: StoredBatch; readonly edits: Edits; readonly original?: OriginalGroup }, void, undefined> {
     const { stored, transaction: { signal, config } } = this;
     const source = await this.source(slice, builder);
     if (!source) {
@@ -264,17 +270,18 @@ export class GroupWriter {
       const { rows } = group;
       if (rows === 0) {continue;}
       if (among && !builder.needsKeys && !hasKeys(source, group, among) && await builder.copy(source, group, [], signal)) {continue;}
-      const found = await source.readGroup(group, first, signal);
+      const pages: PageRange[] = [];
+      const found = await source.readGroup(group, first, signal, pages);
       if (touches) {
         const keys = firstKeys(found, rows);
         if (!touches({ rows, columns: found, keys }, first) && await builder.copy(source, group, keys, signal)) {continue;}
       }
-      const rest = await source.readGroup(group, others, signal);
+      const rest = await source.readGroup(group, others, signal, pages);
       const columns = stored.map((field) => first.includes(field) ? found[first.indexOf(field)] as ColumnVector : rest[others.indexOf(field)] as ColumnVector);
       const batch = { rows, columns, keys: allKeys(columns, rows) };
       const edits = edit(batch);
       if (edits.size === 0 && !touches && await builder.copy(source, group, batch.keys, signal)) {continue;}
-      yield { batch, edits };
+      yield { batch, edits, original: { file: source, group, pages } };
     }
   }
 
@@ -296,7 +303,7 @@ export class GroupWriter {
     const commitTime = stored.findIndex(({ name }) => name === COMMIT_TIME_FIELD);
     let updates = 0;
     const own = format.create(partition, fileId, instant, token);
-    for await (const { batch, edits } of this.edited(slice, edit, own, probe)) {
+    for await (const { batch, edits, original } of this.edited(slice, edit, own, probe)) {
       transaction.signal?.throwIfAborted();
       const replaced = new Map<number, unknown[] | null>();
       for (const [row, values] of edits) {
@@ -315,6 +322,18 @@ export class GroupWriter {
         updates++;
       }
       const { rows, columns, kept } = editRows(batch.columns, batch.rows, replaced);
+      // With the same row positions, columns untouched by the edits can keep their compressed pages.
+      if (original && !kept && edits.size > 0) {
+        const changed = new Map<string, ColumnVector>();
+        for (const [slot, field] of stored.entries()) {
+          const vector = columns[slot] as ColumnVector;
+          // A callback can edit a nested value or byte array in place.
+          const mutable = typeof field.type === 'object' || field.type === 'binary' || field.type === 'blob' || field.type === 'variant';
+          if (mutable || vector !== batch.columns[slot]) {changed.set(field.name, vector);}
+        }
+        const { file, group, pages } = original;
+        if (await own.copy(file, group, batch.keys, transaction.signal, { changed, pages })) {continue;}
+      }
       own.append(this.metaOf(columns, kept ? pickRows(batch.keys, kept) : batch.keys), columns.slice(metaWidth), rows);
     }
     const insert = (batch: WriteBatch, rows: readonly number[]): void => {

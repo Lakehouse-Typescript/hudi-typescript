@@ -8,10 +8,10 @@ import { invalid } from './errors.js';
 import { baseFileName } from './file-names.js';
 import { MetadataPartition } from './metadata-table.js';
 import { constantVector } from './parquet-read.js';
-import type { ColumnVector, ParquetFile, RowGroupInfo } from './parquet-read.js';
+import type { ColumnVector, PageRange, ParquetFile, RowGroupInfo } from './parquet-read.js';
 import { parquetCodec, ParquetFileWriter } from './parquet-write.js';
 import type { ColumnSummary, ParquetWriteOptions } from './parquet-write.js';
-import { COMMIT_SEQNO_FIELD, FILE_NAME_FIELD, printAvroSchema, RECORD_KEY_FIELD, withMetaFields } from './schema.js';
+import { COMMIT_SEQNO_FIELD, FILE_NAME_FIELD, PARTITION_PATH_FIELD, printAvroSchema, RECORD_KEY_FIELD, withMetaFields } from './schema.js';
 import type { HudiField, HudiStruct } from './schema.js';
 import type { Settings } from './settings.js';
 
@@ -170,9 +170,20 @@ export class BaseFileBuilder {
   matches(file: ParquetFile): boolean {return this.writer.matches(file);}
 
   /** Takes over a row group of a file that matches, where that is possible. */
-  async copy(file: ParquetFile, group: RowGroupInfo, keys: ColumnVector, signal?: AbortSignal): Promise<boolean> {
-    const changed = new Map(this.metaFields ? [[FILE_NAME_FIELD, constantVector(this.name, group.rows)]] : []);
-    if (!await this.writer.copy(file, group, changed, signal)) {return false;}
+  async copy(
+    file: ParquetFile, group: RowGroupInfo, keys: ColumnVector, signal?: AbortSignal,
+    update?: { readonly changed: ReadonlyMap<string, ColumnVector>; readonly pages: readonly PageRange[] },
+  ): Promise<boolean> {
+    const changed = new Map(update?.changed);
+    if (this.metaFields) {
+      changed.set(FILE_NAME_FIELD, constantVector(this.name, group.rows));
+      if (update) {
+        changed.set(PARTITION_PATH_FIELD, constantVector(this.partition, group.rows));
+        // As in append(), the base file supplies the record keys.
+        changed.delete(RECORD_KEY_FIELD);
+      }
+    }
+    if (!await this.writer.copy(file, group, changed, signal, update?.pages)) {return false;}
     this.written += group.rows;
     this.addKeys(keys, group.rows);
     return true;

@@ -126,6 +126,8 @@ function hasPositions({ header }: LogBlock, base: BaseFile | undefined): boolean
 export class SliceReader {
   /** The columns to return, then those that merging needs as well. */
   private readonly required: readonly HudiField[];
+  /** Without columns needed only to locate rows by key. */
+  private readonly byPosition: readonly HudiField[];
   private readonly keySlots: readonly ColumnPath[];
   private readonly keyNames: readonly string[];
   private readonly commitSlot: number;
@@ -138,19 +140,23 @@ export class SliceReader {
     this.matches = condition?.tester(columns);
     this.testsKeys = condition?.paths.every((path) => path === RECORD_KEY_FIELD || keyFields.includes(path)) ?? false;
     this.keyNames = metaFields ? [RECORD_KEY_FIELD] : keyFields;
-    const required = [...columns];
     const names = [
-      ...this.keyNames, ...Merger.requiredColumns(rules), ...(within ? [COMMIT_TIME_FIELD] : []),
+      ...Merger.requiredColumns(rules), ...(within ? [COMMIT_TIME_FIELD] : []),
       // A merge function gets whole rows.
       ...(rules.mode === 'custom' ? schema.fields.map(({ name }) => name) : []),
     ];
-    for (const name of names) {
-      const field = fieldOf(schema, name) ?? (name === OPERATION_FIELD ? operationField : fieldOf(schema, name.split('.')[0] as string));
-      if (field && !required.some((column) => column.name === field.name)) {required.push(field);}
-    }
-    this.required = required;
-    this.keySlots = this.keyNames.flatMap((name) => columnPath(required, name) ?? []);
-    this.commitSlot = required.findIndex(({ name }) => name === COMMIT_TIME_FIELD);
+    const include = (extra: readonly string[]): HudiField[] => {
+      const result = [...columns];
+      for (const name of extra) {
+        const field = fieldOf(schema, name) ?? (name === OPERATION_FIELD ? operationField : fieldOf(schema, name.split('.')[0] as string));
+        if (field && !result.some((column) => column.name === field.name)) {result.push(field);}
+      }
+      return result;
+    };
+    this.required = include([...this.keyNames, ...names]);
+    this.byPosition = within || rules.mode === 'custom' ? this.required : include(names);
+    this.keySlots = this.keyNames.flatMap((name) => columnPath(this.required, name) ?? []);
+    this.commitSlot = this.required.findIndex(({ name }) => name === COMMIT_TIME_FIELD);
   }
 
   private get outputWidth(): number {return this.plan.within ? this.required.length : this.plan.columns.length;}
@@ -249,7 +255,7 @@ export class SliceReader {
       const keys = partial ? undefined : plan.keys;
       const lookup = positional ? undefined : new KeyLookup(changes as Map<string, Change>);
       const find = (key: string | number): Change | undefined => lookup ? lookup.get(key as string) : changes.get(key);
-      for await (const found of this.readBase(slice.base, changes.size > 0 || plan.within ? this.required : plan.columns, pruning, keys)) {
+      for await (const found of this.readBase(slice.base, changes.size > 0 || plan.within ? merger.columns : plan.columns, pruning, keys)) {
         const batch: Selected = complete ? found : this.written(found);
         const placeOf = positional ? placesOf((row) => found.start + row, batch.kept) : undefined;
         if (changes.size === 0) {yield { rows: batch.rows, columns: batch.columns, placeOf }; continue;}
@@ -332,12 +338,8 @@ export class SliceReader {
     slice: FileSlice,
   ): Promise<{ changes: Map<string | number, Change>; merger: Merger; positional: boolean; complete: boolean; partial: boolean }> {
     const { storage, timeline, until, within, signal, rules, custom } = this.plan;
-    const { required } = this;
-    const merger = new Merger(rules, required, custom?.(required));
     const changes = new Map<string | number, Change>();
     const keyOf = keyReader(this.keyNames, this.keySlots);
-    const width = required.length;
-    const cells: unknown[][] = Array.from({ length: width }, () => [null]);
     let blocks = await scanLogs(storage, slice.logs, { timeline, until, within, signal });
     // An update of some columns is no row without the older values of the others.
     const partial = blocks.some(({ block }) => rules.partial !== undefined || block.header.get(Header.isPartial) === 'true');
@@ -345,6 +347,10 @@ export class SliceReader {
     if (within && complete) {blocks = await scanLogs(storage, slice.logs, { timeline, until, signal });}
     // Positions name single rows, which matters where the base file has a key more than once.
     const positional = blocks.every(({ block }) => hasPositions(block, slice.base));
+    const required = positional ? this.byPosition : this.required;
+    const merger = new Merger(rules, required, custom?.(required));
+    const width = required.length;
+    const cells: unknown[][] = Array.from({ length: width }, () => [null]);
     for (const { block, instant } of blocks) {
       const content = await block.content();
       const positions = positional ? decodePositions(block.header.get(Header.recordPositions) ?? '') : undefined;
@@ -355,7 +361,7 @@ export class SliceReader {
         }
         continue;
       }
-      const { rows, present } = await this.blockRows(block, content, instant, slice.partition);
+      const { rows, present } = await this.blockRows(block, content, instant, slice.partition, required);
       if (positions) {
         for (const [index, row] of rows.entries()) {
           const key = positions[index] as number;
@@ -378,9 +384,8 @@ export class SliceReader {
   }
 
   private async blockRows(
-    block: LogBlock, content: Uint8Array, instant: string, partition: string,
+    block: LogBlock, content: Uint8Array, instant: string, partition: string, required = this.required,
   ): Promise<{ rows: unknown[][]; present?: boolean[] | undefined }> {
-    const { required } = this;
     const partial = block.header.get(Header.isPartial) === 'true';
     const presentIn = (stored: HudiStruct, fields: readonly HudiField[]): boolean[] | undefined => partial
       ? fields.map((field) => storedField(stored, field) !== undefined) : undefined;
@@ -425,7 +430,7 @@ export class SliceReader {
 
   private mergeBatch(batch: Batch, changes: Map<string | number, Change>, find: (key: string | number) => Change | undefined, merger: Merger, keyOf: KeyOf): Selected {
     const { rows, columns } = batch;
-    const width = this.required.length;
+    const width = merger.columns.length;
     const wanted = columns.slice(0, this.outputWidth);
     const edits = new Map<number, unknown[] | null>();
     for (let row = 0; row < rows; row++) {

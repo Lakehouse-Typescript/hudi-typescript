@@ -309,6 +309,19 @@ function plannedRanges(metadata: FileMetaData, group: number, names: ReadonlySet
   return joined;
 }
 
+/** @internal Compressed pages held only while rewriting one row group. */
+export interface PageRange {
+  readonly start: number;
+  readonly bytes: Uint8Array;
+}
+
+function findBytes(parts: readonly PageRange[]) {
+  return (start: number, end: number): Uint8Array | undefined => {
+    const part = parts.find((candidate) => candidate.start <= start && end <= candidate.start + candidate.bytes.length);
+    return part?.bytes.subarray(start - part.start, end - part.start);
+  };
+}
+
 /** @internal An opened Parquet file. */
 export class ParquetFile {
   /** What the file holds, taken from its physical schema. */
@@ -393,10 +406,13 @@ export class ParquetFile {
     return { bytes: sum('total_compressed_size'), uncompressedBytes: sum('total_uncompressed_size') };
   }
 
-  /** Reads the wanted columns of one row group. Columns the file does not have get their default. */
-  async readGroup(group: RowGroupInfo, wanted: readonly HudiField[], signal?: AbortSignal): Promise<ColumnVector[]> {
+  /**
+   * Reads the wanted columns of one row group. Columns the file does not have get their default.
+   * A rewrite can retain the compressed pages to copy unchanged columns without reading them again.
+   */
+  async readGroup(group: RowGroupInfo, wanted: readonly HudiField[], signal?: AbortSignal, retain?: PageRange[]): Promise<ColumnVector[]> {
     const names = new Set(wanted.flatMap((field) => storedField(this.schema, field)?.name ?? []));
-    const decoded = names.size > 0 && group.rows > 0 ? await this.decode(group, names, signal) : new Map<string, ColumnData[]>();
+    const decoded = names.size > 0 && group.rows > 0 ? await this.decode(group, names, signal, retain) : new Map<string, ColumnData[]>();
     const vectors = new Map<string, ColumnVector>();
     return wanted.map((field) => {
       const stored = storedField(this.schema, field)?.name;
@@ -412,16 +428,16 @@ export class ParquetFile {
   }
 
   /** Loads the bytes of some columns of a row group. */
-  private async bytes(group: RowGroupInfo, names: ReadonlySet<string>, signal?: AbortSignal): Promise<(start: number, end: number) => Uint8Array | undefined> {
+  private async bytes(
+    group: RowGroupInfo, names: ReadonlySet<string>, signal?: AbortSignal, retain?: PageRange[],
+  ): Promise<(start: number, end: number) => Uint8Array | undefined> {
     const parts = await Promise.all(plannedRanges(this.physical, group.index, names).map(async ([start, end]) => {
       const bytes = await this.source.read(start, Math.min(end, this.footerStart));
-      return { start, end: start + bytes.length, bytes };
+      return { start, bytes };
     }));
     signal?.throwIfAborted();
-    return (start, end) => {
-      const part = parts.find((candidate) => candidate.start <= start && end <= candidate.end);
-      return part?.bytes.subarray(start - part.start, end - part.start);
-    };
+    if (retain) {for (const part of parts) {retain.push(part);}}
+    return findBytes(parts);
   }
 
   /** What the file's own schema says about a top-level column and the fields in it. */
@@ -431,10 +447,12 @@ export class ParquetFile {
   bytesOf(group: RowGroupInfo): number {return Number(this.metadata.row_groups[group.index]?.total_byte_size ?? 0n);}
 
   /** Columns of a row group as they are in the file, by name. Undefined where parts of them are somewhere else. */
-  async storedColumns(group: RowGroupInfo, names: ReadonlySet<string>, signal?: AbortSignal): Promise<ReadonlyMap<string, readonly StoredChunk[]> | undefined> {
+  async storedColumns(
+    group: RowGroupInfo, names: ReadonlySet<string>, signal?: AbortSignal, retained?: readonly PageRange[],
+  ): Promise<ReadonlyMap<string, readonly StoredChunk[]> | undefined> {
     const chunks = (this.metadata.row_groups[group.index]?.columns ?? []).filter(({ meta_data: data }) => !data || names.has(data.path_in_schema[0] ?? ''));
     if (chunks.some((chunk) => !chunk.meta_data || chunk.file_path !== undefined || chunk.crypto_metadata || chunk.encrypted_column_metadata)) {return undefined;}
-    const find = await this.bytes(group, names, signal);
+    const find = retained ? findBytes(retained) : await this.bytes(group, names, signal);
     const result = new Map<string, StoredChunk[]>();
     for (const { meta_data: data } of chunks) {
       const metadata = data as ColumnMetaData;
@@ -448,10 +466,10 @@ export class ParquetFile {
     return result;
   }
 
-  private async decode(group: RowGroupInfo, names: ReadonlySet<string>, signal?: AbortSignal): Promise<Map<string, ColumnData[]>> {
+  private async decode(group: RowGroupInfo, names: ReadonlySet<string>, signal?: AbortSignal, retain?: PageRange[]): Promise<Map<string, ColumnData[]>> {
     const { source, physical } = this;
     const stored = physical.row_groups[group.index] as parquetTypes.RowGroup;
-    const find = await this.bytes(group, names, signal);
+    const find = await this.bytes(group, names, signal, retain);
     const schema = selectElements(physical.schema, names);
     const columns = stored.columns.filter((column) => names.has(column.meta_data?.path_in_schema[0] ?? ''));
     return parquetReadChunks.readParquetChunks({

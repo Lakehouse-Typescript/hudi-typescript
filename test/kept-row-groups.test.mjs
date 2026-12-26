@@ -82,3 +82,32 @@ for (const metaFields of [true, false]) {
     await change((own) => own.delete({ where: ({ n }) => n === 77 }), () => {model.delete(row(77).id);});
   });
 }
+
+test('an upsert keeps the pages of unchanged columns and refreshes the row metadata', async () => {
+  const storage = new MemoryStorage();
+  const fields = s.struct({ id: s.string(), city: s.string(), fare: s.double().nullable() });
+  const table = await createTable(storage, fields, { type: 'copy-on-write', recordKey: 'id', partitionBy: 'city' });
+  const row = (n, fare = 0) => ({ id: `ride-${n}`, city: 'Hanoi', fare });
+  const first = await table.append(Array.from({ length: rows }, (_, n) => row(n)), { 'hoodie.parquet.page.size': 8192 });
+  // A fresh encoding would use a different page size and produce different bytes.
+  const next = await first.upsert([row(3, -0), row(8, null)], { 'hoodie.parquet.page.size': 1 << 20, 'hoodie.parquet.bloom.filter.enabled': true });
+  const pages = async (snapshot) => {
+    const [base] = await snapshot.planBaseFiles();
+    const file = await ParquetFile.open(bytesSource(await storage.read(base.path)));
+    const chunks = await file.storedColumns(file.groups[0], new Set(['id']));
+    return chunks.get('id')[0].bytes;
+  };
+  assert.equal(Buffer.compare(await pages(next), await pages(first)), 0);
+  const [base] = await next.planBaseFiles();
+  const columns = ['id', 'fare', '_hoodie_commit_time', '_hoodie_commit_seqno', '_hoodie_partition_path', '_hoodie_file_name', '_hoodie_record_key'];
+  const found = await next.read({ columns, where: "id in ('ride-2', 'ride-3', 'ride-8')" });
+  assert.deepEqual(found.map(({ fare }) => fare), [0, -0, null]);
+  for (const [i, item] of found.entries()) {
+    const instant = i === 0 ? first.instant : next.instant;
+    assert.equal(item._hoodie_commit_time, instant);
+    assert.ok(item._hoodie_commit_seqno.startsWith(`${instant}_`));
+    assert.equal(item._hoodie_record_key, item.id);
+    assert.equal(item._hoodie_partition_path, 'Hanoi');
+    assert.equal(item._hoodie_file_name, base.path.split('/').at(-1));
+  }
+});

@@ -4,7 +4,7 @@ import type { parquetTypes } from 'parquet-typescript/internal';
 import { invalid, UnsupportedHudiFeatureError } from './errors.js';
 import { comparator } from './ordering.js';
 import type { Compare } from './ordering.js';
-import type { ColumnVector, ParquetFile, RowGroupInfo, StoredChunk } from './parquet-read.js';
+import type { ColumnVector, PageRange, ParquetFile, RowGroupInfo, StoredChunk } from './parquet-read.js';
 import { blobStruct, decimalWidth, vectorBytes } from './schema.js';
 import type { HudiField, HudiStruct, HudiType } from './schema.js';
 import { decodeUtf8, encodeUtf8 } from './text.js';
@@ -275,11 +275,14 @@ export class ParquetFileWriter {
    * Takes over a row group of a file that matches, without a change to its pages. `changed` has the columns that do get other values.
    * Returns false if the row group cannot stay as it is, or if it is so small that it should become part of a bigger one.
    */
-  async copy(file: ParquetFile, group: RowGroupInfo, changed: ReadonlyMap<string, ColumnVector>, signal?: AbortSignal): Promise<boolean> {
+  async copy(
+    file: ParquetFile, group: RowGroupInfo, changed: ReadonlyMap<string, ColumnVector>, signal?: AbortSignal, retained?: readonly PageRange[],
+  ): Promise<boolean> {
     const { groupRows = usualGroupRows, waitingRows } = this;
     if (waitingRows > 0 && waitingRows < groupRows / 2 || group.rows < groupRows / 2 && file.bytesOf(group) < bigGroupBytes) {return false;}
     const kept = this.columns.filter(({ field }) => !changed.has(field.name));
-    const stored = await file.storedColumns(group, new Set(kept.map(({ field }) => field.name)), signal);
+    if (kept.length === 0) {return false;}
+    const stored = await file.storedColumns(group, new Set(kept.map(({ field }) => field.name)), signal, retained);
     if (!stored || [...stored.values()].some((chunks) => chunks.some(({ metadata }) => metadata.codec !== this.codec))) {return false;}
     this.flush();
     const fragments = this.columns.map((column) => {

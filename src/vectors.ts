@@ -40,6 +40,12 @@ export function pickRows(vector: ColumnVector, rows: ArrayLike<number>): ColumnV
 
 function withValues(vector: ColumnVector, slot: number, edits: RowEdits): ColumnVector {
   if (edits.size === 0) {return vector;}
+  // Keep the vector itself when every edit leaves this column alone. Object.is distinguishes signed zeros.
+  let same = true;
+  for (const [row, values] of edits) {
+    if (!Object.is(vector[row], values?.[slot])) {same = false; break;}
+  }
+  if (same) {return vector;}
   let fits = numbersOf(vector) !== undefined;
   if (fits) {
     const kind = vector instanceof BigInt64Array ? 'bigint' : 'number';
