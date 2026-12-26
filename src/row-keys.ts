@@ -1,18 +1,19 @@
 import { HudiError, invalid } from './errors.js';
-import { keyGenerator, recordKeys } from './key-generator.js';
+import { keyGenerator, partitionKey, recordKeys } from './key-generator.js';
 import { columnPath } from './ordering.js';
 import type { Condition } from './predicate.js';
-import { rowReader } from './row-values.js';
+import { valueWriter } from './row-values.js';
 import type { Row } from './schema-builder.js';
 import { fieldOf, kindOf, RECORD_KEY_FIELD } from './schema.js';
 import type { HudiField, HudiStruct } from './schema.js';
 import type { Settings } from './settings.js';
 import type { TableConfig } from './table-config.js';
+import type { IndexChoice, Wanted } from './tagging.js';
 import { isRecord } from './text.js';
 
 /**
  * The key of a row: the value of the key column, or an object with all key columns. An object that has the partition columns
- * too, such as a whole row, is looked for in its partition only.
+ * too, such as a whole row, is looked for in its partition only when keys are unique per partition.
  */
 export type RowKey = string | number | bigint | Date | Uint8Array | object;
 
@@ -21,8 +22,15 @@ export function needsKey({ recordKeyFields }: TableConfig, what: string): void {
   if (recordKeyFields.length === 0) {throw new HudiError('INVALID_OPERATION', `${what} needs a table with a recordKey`);}
 }
 
-/** @internal Keys that were given as values or objects, in the table's own form. */
-export function readKeys(config: TableConfig, settings: Settings, schema: HudiStruct, keys: Iterable<RowKey>): { keys: string[]; partitions: string[] | undefined } {
+interface RequestedKeys extends Wanted {
+  /** First request for this row, whether by key alone or by key and partition. */
+  position(key: string, partition: string): number | undefined;
+}
+
+/** @internal Keys to look up and the partitions in which they match. */
+export function readKeys(
+  config: TableConfig, settings: Settings, schema: HudiStruct, keys: Iterable<RowKey>, scope: IndexChoice['scope'],
+): RequestedKeys {
   const top = (names: readonly string[]): string[] => [...new Set(names.map((name) => fieldOf(schema, name) ? name : name.split('.')[0] as string))];
   const keyNames = top(config.recordKeyFields);
   const partitionNames = top(config.partitionSpec.map(({ name }) => name));
@@ -33,20 +41,47 @@ export function readKeys(config: TableConfig, settings: Settings, schema: HudiSt
     if (keyNames.length !== 1 || only === undefined || config.recordKeyFields[0] !== only) {throw invalid(`A key of this table is an object with ${config.recordKeyFields.join(', ')}`);}
     return { [only]: key };
   });
-  const hasPartitions = partitionNames.length > 0 && list.every((key) => partitionNames.every((name) => name in key));
-  const names = [...new Set([...keyNames, ...hasPartitions || partitionNames.length === 0 ? partitionNames : []])];
-  const fields = names.flatMap((name) => fieldOf(schema, name) ?? []);
-  const read = rowReader(fields);
+  const given = list.map((key) => partitionNames.every((name) => name in key));
+  // Table-wide indexes ignore partition hints but still validate fully specified batches.
+  const withPartitions = scope === 'partition' ? given.some(Boolean) : given.every(Boolean);
+  const names = new Set([...keyNames, ...withPartitions ? partitionNames : []]);
   const columns: unknown[][] = schema.fields.map(() => []);
-  const slots = fields.map((field) => schema.fields.indexOf(field));
-  for (const [row, key] of list.entries()) {
-    const values = read(Object.fromEntries(names.map((name) => [name, key[name]])));
-    for (const [index, slot] of slots.entries()) {(columns[slot] as unknown[])[row] = values[index];}
+  for (const [slot, field] of schema.fields.entries()) {
+    if (!names.has(field.name)) {continue;}
+    const take = valueWriter(field);
+    const required = keyNames.includes(field.name);
+    columns[slot] = list.map((key, row) => required || given[row] ? take(key[field.name]) : undefined);
   }
   const key = recordKeys(config, schema.fields, settings.get);
   if (!key) {throw new HudiError('INVALID_OPERATION', 'Keys need a table with a recordKey');}
-  const generator = hasPartitions || partitionNames.length === 0 ? keyGenerator(config, schema.fields, settings.get) : undefined;
-  return { keys: list.map((_, row) => key(columns, row)), partitions: generator && list.map((_, row) => generator.partition(columns, row)) };
+  const generator = withPartitions ? keyGenerator(config, schema.fields, settings.get) : undefined;
+  const records = list.map((_, row) => key(columns, row));
+  const partitions = given.map((present, row) => present ? generator?.partition(columns, row) : undefined);
+  return requestedKeys(records, scope === 'partition' ? partitions : undefined);
+}
+
+function requestedKeys(keys: string[], partitions: (string | undefined)[] | undefined): RequestedKeys {
+  const anywhere = new Map<string, number>();
+  const local = new Map<string, number>();
+  for (const [row, record] of keys.entries()) {
+    const partition = partitions?.[row];
+    if (partition !== undefined) {
+      const place = partitionKey(partition, record);
+      if (!local.has(place)) {local.set(place, row);}
+    } else if (!anywhere.has(record)) {anywhere.set(record, row);}
+  }
+  const position = (record: string, partition: string): number | undefined => {
+    const any = anywhere.get(record);
+    const here = local.size ? local.get(partitionKey(partition, record)) : undefined;
+    return here === undefined ? any : any === undefined ? here : Math.min(here, any);
+  };
+  if (partitions?.every((partition) => partition !== undefined)) {
+    return { keys, partitions, rows: [...local.values()], position };
+  }
+  // A mixed batch must look in every partition. Look up each key once and check its scope on the resulting slices.
+  const requests = local.size ? new Map(anywhere) : anywhere;
+  for (const row of local.values()) {requests.set(keys[row] as string, row);}
+  return { keys, partitions: undefined, rows: [...requests.values()], position };
 }
 
 /** Types of key columns whose equal values have one text in keys, whatever the writer's settings were. */

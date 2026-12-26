@@ -183,6 +183,11 @@ function compileKey(columns: readonly HudiField[], names: readonly string[], nam
 const PARTITION_COLUMNS = 'hoodie.datasource.write.partitionpath.field';
 const LOGICAL_TIMES = 'hoodie.datasource.write.keygenerator.consistent.logical.timestamp.enabled';
 
+/** @internal A map key for a partition and a record key. Both can contain the same separators. */
+export function partitionKey(partition: string, key: string): string {
+  return `${partition.length}:${partition}${key}`;
+}
+
 /** @internal Makes record keys. Undefined for tables without them. `columns` need only be those of the key. */
 export function recordKeys(config: TableConfig, columns: readonly HudiField[], setting: Setting = (key) => config.get(key)): KeyGenerator['key'] {
   const { recordKeyFields, partitionSpec } = config;

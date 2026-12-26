@@ -126,6 +126,49 @@ for (const type of ['copy-on-write', 'merge-on-read']) {
       await assert.rejects(next.delete({}), refused('INVALID_ARGUMENT', /where or keys/u));
     });
 
+    for (const [index, settings] of [
+      ['files', {}],
+      ['buckets', { 'hoodie.index.type': 'BUCKET', 'hoodie.bucket.index.num.buckets': 2 }],
+      ['partitioned records', { 'hoodie.metadata.record.level.index.enable': true }],
+    ]) {
+      test(`getAll respects each key's partition with ${index}`, async () => {
+        const table = await (await create({ type, recordKey: 'id', partitionBy: 'city', ...settings }))
+          .append([...start, row('a', 'y', 5)], settings);
+        const a = { id: 'a', city: 'y' };
+        assert.deepEqual(await table.getAll([a, 'b', a, 'absent'], { columns: ['n'] }), [{ n: 5 }, { n: 2 }]);
+        assert.deepEqual(await table.getAll([a, 'b', 'a']), [row('a', 'y', 5), start[1], start[0]]);
+      });
+
+      test(`delete respects each key's partition with ${index}`, async () => {
+        const table = await (await create({ type, recordKey: 'id', partitionBy: 'city', ...settings }))
+          .append([...start, row('a', 'y', 5), row('b', 'y', 6)], settings);
+        const next = await table.delete({ keys: ['b', { id: 'a', city: 'x' }, { id: 'c', city: 'x' }], ...settings });
+        assert.deepEqual(await contents(next), ['a y 5', 'c y 3', 'd y 4']);
+      });
+    }
+
+    test('a mixed delete validates partition values before writing', async () => {
+      const table = await filled();
+      await assert.rejects(table.delete({ keys: ['b', { id: 'a', city: 123 }] }), refused('INVALID_ARGUMENT', /city/u));
+      assert.deepEqual(await contents(table), sorted(start));
+    });
+
+    test('a table-wide record index still finds keys that changed partitions', async () => {
+      const table = await filled({ recordIndex: true });
+      const keys = [{ id: 'c', city: 'x' }, 'b'];
+      assert.deepEqual(await table.getAll(keys), [start[2], start[1]]);
+      assert.deepEqual(await contents(await table.delete({ keys })), ['a x 1', 'd y 4']);
+    });
+
+    test('newlines in a partition and a key do not join distinct rows', async () => {
+      const table = await create({ type, recordKey: 'id', partitionBy: 'city', 'hoodie.datasource.write.partitionpath.urlencode': false });
+      const pair = [row('b\nc', 'a', 1), row('c', 'a\nb', 2)];
+      const inserted = await table.upsert(pair);
+      assert.deepEqual(await contents(inserted), sorted(pair));
+      assert.deepEqual(await inserted.getAll(pair), pair);
+      assert.deepEqual(await contents(await inserted.delete({ keys: pair })), []);
+    });
+
     test('overwrite replaces the table or the partitions of the rows', async () => {
       const table = await (await filled()).overwrite([row('e', 'x', 5)], { partitions: 'written' });
       assert.deepEqual(await contents(table), ['c y 3', 'd y 4', 'e x 5']);

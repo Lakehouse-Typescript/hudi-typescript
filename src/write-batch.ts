@@ -1,4 +1,5 @@
 import { invalid } from './errors.js';
+import { partitionKey } from './key-generator.js';
 import type { KeyGenerator } from './key-generator.js';
 import type { Change, Merger } from './merge.js';
 import type { ColumnVector } from './parquet-read.js';
@@ -107,7 +108,7 @@ export function mergeDuplicates(batch: WriteBatch, merger: Merger, scope: 'table
     return deleted.has(row) ? { ...own, deleted: true } : own;
   };
   for (let row = 0; row < rows; row++) {
-    const key = scope === 'table' ? keys[row] as string : `${partitions[row] as string}\n${keys[row] as string}`;
+    const key = scope === 'table' ? keys[row] as string : partitionKey(partitions[row] as string, keys[row] as string);
     const older = kept.get(key);
     if (older === undefined) {kept.set(key, row); continue;}
     const [left, right] = [change(older), change(row)];

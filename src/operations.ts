@@ -246,10 +246,15 @@ export async function deleteRows(context: WriteContext, options: DeleteOptions):
     if (where !== undefined) {return deleteWhere(context, writer, transaction, where, signal);}
     const { settings, snapshot, config } = transaction;
     const { index, finder } = writer;
-    const wanted = readKeys(config, settings, snapshot.schema, list as RowKey[]);
-    const rows = [...new Map(wanted.keys.map((key, row) => [wanted.partitions && index.scope === 'partition' ? `${wanted.partitions[row] as string}\n${key}` : key, row])).values()];
-    const located = await finder.find({ keys: wanted.keys, partitions: index.scope === 'table' ? undefined : wanted.partitions, rows }, index.kind);
-    const edits = new Map(Array.from(located, ([slice, own]) => [slice, { rows: [], removals: new Set(own.map((row) => wanted.keys[row] as string)) }]));
+    const wanted = readKeys(config, settings, snapshot.schema, list as RowKey[], index.scope);
+    const located = await finder.find(wanted, index.kind);
+    const edits = new Map<FileSlice, GroupEdit>();
+    for (const [slice, own] of located) {
+      for (const row of own) {
+        const key = wanted.keys[row] as string;
+        if (wanted.position(key, slice.partition) !== undefined) {edit(edits, slice).removals.add(key);}
+      }
+    }
     await writer.write(new WriteBatch(writer.fields), edits, []);
     return writer.draft();
   });

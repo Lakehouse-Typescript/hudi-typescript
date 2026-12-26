@@ -159,6 +159,11 @@ const trip = await trips.get('a');
 const some = await trips.getAll(['a', 'b'], { columns: ['id', 'fare'] });
 ```
 
+When keys are unique per partition, `getAll()` and `delete()` accept a mix of
+keys and objects with all partition columns. For example,
+`[{ id: 'a', city: 'paris' }, 'b']` matches `a` only in Paris and `b` in
+every partition. A table-wide index looks up both keys across the table.
+
 `mode: 'read-optimized'` reads the base files of a merge-on-read table, which
 is the state of the last compaction. `columns` can also name Hudi's own
 columns, such as `_hoodie_commit_time`.
