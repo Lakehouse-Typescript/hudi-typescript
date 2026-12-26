@@ -51,6 +51,22 @@ console.log(await second.read({ columns: ['id', 'fare'], where: 'fare < 10' }));
 those with the same key, then returns a handle to the table as it is after the
 commit. `read()` returns rows, typed by the schema.
 
+### Filter by an exact value
+
+The same `where` condition works with `read()`, `update()`, and `delete()`.
+For a 64-bit integer such as `ts`, use a `bigint` in an object filter or
+write the digits directly in SQL. Both forms keep the full value.
+
+```js
+await second.read({ where: { column: 'ts', op: 'eq', value: 9007199254740993n } });
+await second.read({ where: 'ts = 9007199254740993' });
+```
+
+Filters also keep microsecond boundaries on `s.timestampMillis()` and
+`s.timestampNtzMillis()` columns. A row stored at `0` microseconds matches
+`at < timestamp '1970-01-01 00:00:00.000001'`. An equality filter for that
+timestamp leaves the row untouched.
+
 ## What you can do
 
 - Create and open copy-on-write and merge-on-read tables, and `append`,

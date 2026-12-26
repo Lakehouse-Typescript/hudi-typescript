@@ -9,7 +9,7 @@ import { valueWriter } from './row-values.js';
 import { describeType, kindOf } from './schema.js';
 import type { HudiField, HudiType } from './schema.js';
 import type { Row } from './schema-builder.js';
-import { rescale } from './values.js';
+import { floorDiv } from './values.js';
 
 type Comparison = 'eq' | 'neq' | 'lt' | 'lte' | 'gt' | 'gte';
 
@@ -197,7 +197,6 @@ function compareFloats(left: unknown, right: unknown): number {
 }
 
 const floats = new Set(['float', 'double']);
-const wholeNumbers = new Set(['int', 'long']);
 const scalars = new Set([
   'boolean', 'int', 'long', 'float', 'double', 'string', 'binary', 'date', 'timestamp', 'timestamp_millis', 'timestamp_ntz',
   'timestamp_ntz_millis', 'time_millis', 'time_micros', 'uuid', 'decimal', 'fixed', 'enum',
@@ -206,11 +205,33 @@ const scalars = new Set([
 interface Literal {
   readonly value: unknown;
   readonly compare: Compare;
-  /** The value has more digits than the column can hold, and a scale of its own. */
-  readonly isFiner?: boolean;
+  /** No stored value can equal this literal, so it cannot be a lookup key. */
+  readonly inexact?: boolean;
 }
 
 const numeric = /^[+-]?(\d+\.?\d*|\.\d+)(e[+-]?\d+)?$/iu;
+
+/**
+ * Express a boundary in the column's units once, when binding the filter.
+ * If it lies between two values, even the lower one is strictly less than it.
+ */
+function scaledLiteral(type: HudiType, compare: Compare, units: bigint, divisor: bigint): Literal {
+  const lower = divisor === 1n ? units : floorDiv(units, divisor);
+  if ((type === 'int' || type === 'long') && BigInt.asIntN(type === 'int' ? 32 : 64, lower) !== lower) {
+    return { value: lower, compare: () => lower < 0n ? 1 : -1, inexact: true };
+  }
+  const value = type === 'int' || type === 'time_millis' ? Number(lower) : lower;
+  if (divisor === 1n || units % divisor === 0n) {return { value, compare };}
+  return { value, compare: (left, right) => compare(left, right) || -1, inexact: true };
+}
+
+function decimalLiteral(text: string, type: HudiType, column: string, compare: Compare, scale: number): Literal {
+  const [mantissa = '', exponent = '0'] = text.toLowerCase().split('e');
+  const extra = Math.max(0, (mantissa.split('.')[1] ?? '').length - Number(exponent) - scale);
+  if (extra > 1000) {throw invalid(`Decimal out of range: ${text}`);}
+  const parse = valueWriter({ name: column, type: { type: 'decimal', precision: 1000, scale: scale + extra }, nullable: false });
+  return scaledLiteral(type, compare, parse(text) as bigint, 10n ** BigInt(extra));
+}
 
 /** Turns a value to compare with into the column's internal form. Null stays null. */
 function literal(value: unknown, type: HudiType, column: string): Literal {
@@ -220,35 +241,41 @@ function literal(value: unknown, type: HudiType, column: string): Literal {
     const number = typeof value === 'string' && numeric.test(value) || typeof value === 'bigint' ? Number(value) : value;
     return { value: type === 'float' && typeof number === 'number' ? Math.fround(number) : valueWriter({ name: column, type, nullable: false })(number), compare };
   }
-  if (typeof type === 'object' && type.type === 'decimal' && (typeof value === 'string' && numeric.test(value) || typeof value === 'number' || typeof value === 'bigint')) {
-    const text = String(value);
-    const [mantissa = '', exponent = '0'] = text.toLowerCase().split('e');
-    const scale = Math.max(type.scale, (mantissa.split('.')[1] ?? '').length - Number(exponent));
-    const own = valueWriter({ name: column, type: { type: 'decimal', precision: 1000, scale }, nullable: false })(text);
-    if (scale === type.scale) {return { value: own, compare };}
-    return { value: own, compare: (left, right) => compare(rescale(left as bigint, type.scale, scale), right), isFiner: true };
+  if (type === 'timestamp_millis' || type === 'timestamp_ntz_millis' || type === 'time_millis') {
+    const micros = type === 'time_millis' ? 'time_micros' : type === 'timestamp_millis' ? 'timestamp' : 'timestamp_ntz';
+    const units = valueWriter({ name: column, type: micros, nullable: false })(value) as bigint;
+    return scaledLiteral(type, compare, units, 1000n);
   }
-  const input = typeof value === 'string' && wholeNumbers.has(kindOf(type)) && numeric.test(value) ? Number(value) : value;
-  return { value: valueWriter({ name: column, type, nullable: false })(input), compare };
+  if (type === 'int' || type === 'long') {
+    if (typeof value === 'bigint' || typeof value === 'number' && Number.isSafeInteger(value)) {
+      return scaledLiteral(type, compare, BigInt(value), 1n);
+    }
+    // An unsafe JS integer has already lost digits. Let the normal writer reject it.
+    if (typeof value === 'string' && numeric.test(value) || typeof value === 'number' && Number.isFinite(value) && !Number.isInteger(value)) {
+      return decimalLiteral(String(value), type, column, compare, 0);
+    }
+  }
+  if (typeof type === 'object' && type.type === 'decimal' && (typeof value === 'string' && numeric.test(value) || typeof value === 'number' || typeof value === 'bigint')) {
+    return decimalLiteral(String(value), type, column, compare, type.scale);
+  }
+  return { value: valueWriter({ name: column, type, nullable: false })(value), compare };
 }
 
 function bindComparison(operand: Operand, op: Comparison, input: unknown): Bound {
   const { name, type } = operand;
   const kind = kindOf(type);
-  if (wholeNumbers.has(kind) && typeof input === 'number' && !Number.isInteger(input) && Number.isFinite(input)) {
-    // No whole number equals 1.5, and every one below it is also below 2.
-    if (op === 'eq' || op === 'neq') {return operandTest(operand, () => op === 'neq', null, () => op === 'neq' ? TRUE : FALSE);}
-    return bindComparison(operand, op === 'lt' || op === 'lte' ? 'lt' : 'gte', Math.ceil(input));
-  }
   const own = literal(input, type, name);
+  if (own.inexact && (op === 'eq' || op === 'neq')) {
+    return operandTest(operand, () => op === 'neq', null, () => op === 'neq' ? TRUE : FALSE);
+  }
   const { value, compare } = own;
   if (value === null) {return operandTest(operand, () => null, null, () => UNKNOWN);}
   return operandTest(operand, (left) => holds(compare(left, value), op), null, comparisonOutcomes(kind, op, own));
 }
 
-function comparisonOutcomes(kind: string, op: Comparison, { value, compare, isFiner = false }: Literal): RangeOutcomes {
+function comparisonOutcomes(kind: string, op: Comparison, { value, compare }: Literal): RangeOutcomes {
   return ({ min, max, mightHave, heedsNaN }) => {
-    if ((op === 'eq' || op === 'neq') && !isFiner && mightHave && !mightHave(value)) {return op === 'eq' ? FALSE : TRUE;}
+    if ((op === 'eq' || op === 'neq') && mightHave && !mightHave(value)) {return op === 'eq' ? FALSE : TRUE;}
     const low = min === undefined ? -Infinity : compare(min, value);
     // NaN is bigger than any other number.
     const high = max === undefined || floats.has(kind) && !heedsNaN ? Infinity : compare(max, value);
@@ -262,21 +289,25 @@ function comparisonOutcomes(kind: string, op: Comparison, { value, compare, isFi
 /** Values that a `Set` finds by themselves. Bytes need a comparison. */
 const hashed = new Set([...scalars].filter((kind) => kind !== 'binary' && kind !== 'fixed'));
 
+function possibleValues(inputs: readonly unknown[], type: HudiType, column: string): unknown[] {
+  const values: unknown[] = [];
+  for (const input of inputs) {
+    const item = literal(input, type, column);
+    if (!item.inexact && item.value !== null) {values.push(item.value);}
+  }
+  return values;
+}
+
 function bindMembership(operand: Operand, inputs: readonly unknown[]): Bound {
   const { name, type } = operand;
   const kind = kindOf(type);
-  const present = inputs.filter((value) => value !== null && value !== undefined);
-  const missing: Match = present.length === inputs.length ? false : null;
-  const fits = present.filter((value) => !(wholeNumbers.has(kind) && typeof value === 'number' && !Number.isInteger(value)));
-  const literals = fits.map((value) => literal(value, type, name));
+  const missing: Match = inputs.some((value) => value === null || value === undefined) ? null : false;
   const compare = floats.has(kind) ? compareFloats : comparator(type);
-  const plain = literals.every(({ isFiner }) => !isFiner);
-  const sorted = literals.map(({ value }) => value).sort(compare);
-  const members = hashed.has(kind) && plain ? new Set(sorted) : undefined;
+  const sorted = possibleValues(inputs, type, name).sort(compare);
+  const members = hashed.has(kind) ? new Set(sorted) : undefined;
   const match = members ? (value: unknown): Match => members.has(value) || missing
-    : (value: unknown): Match => literals.some((item) => item.compare(value, item.value) === 0) || missing;
+    : (value: unknown): Match => sorted.some((item) => compare(value, item) === 0) || missing;
   return operandTest(operand, match, null, ({ min, max, mightHave }) => {
-    if (!plain) {return TRUE | outcome(missing);}
     if (mightHave && !sorted.some(mightHave)) {return outcome(missing);}
     let start = 0;
     let end = min === undefined ? 0 : sorted.length;
@@ -391,9 +422,7 @@ function listedValues(item: Predicate, column: string, type: HudiType): unknown[
   }
   if (item.column !== column || item.function !== undefined || item.op !== 'eq' && item.op !== 'in') {return undefined;}
   const given: readonly unknown[] = 'values' in item ? item.values : 'value' in item ? [item.value] : [];
-  const inputs = given.filter((value) => value !== null && value !== undefined && !(wholeNumbers.has(kindOf(type)) && typeof value === 'number' && !Number.isInteger(value)));
-  const values = inputs.map((value) => literal(value, type, column));
-  return floats.has(kindOf(type)) || values.some(({ isFiner }) => isFiner) ? undefined : [...new Set(values.map(({ value }) => value))];
+  return floats.has(kindOf(type)) ? undefined : [...new Set(possibleValues(given, type, column))];
 }
 
 /** @internal What a function makes of a column that a condition tests. */

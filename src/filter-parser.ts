@@ -229,6 +229,8 @@ class FilterParser {
 function numberValue(text: string): unknown {
   const value = Number(text);
   if (/^[+-]?\d+$/u.test(text)) {return Number.isSafeInteger(value) ? value : BigInt(text.replace('+', ''));}
+  const underflow = value === 0 && /[1-9]/u.test(text.split(/e/iu)[0] ?? '');
+  if (underflow || Math.abs(value) > Number.MAX_SAFE_INTEGER) {return text;}
   return text.replace(/^[+-]?0*|\D/gu, '').length <= 15 ? value : text;
 }
 
