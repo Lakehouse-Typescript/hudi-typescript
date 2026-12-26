@@ -1,4 +1,6 @@
-# Hudi features
+# Hudi TypeScript features
+
+[Quick start](README.md#quick-start) · [hudi-typescript](README.md)
 
 - Create, open, read, and write copy-on-write and merge-on-read tables of
   Apache Hudi: `append`, `upsert`, `update`, `delete`, `overwrite`, and

@@ -1,15 +1,12 @@
-# hudi-typescript
+# Hudi TypeScript — Apache Hudi tables and upserts
+
+Read and write Apache Hudi tables in TypeScript and JavaScript, with upserts, time travel, and incremental reads. Look up records by key and follow changes on the Hudi timeline. Read and write on Node.js, Bun, or Deno, read in browsers, and share tables with Spark and hudi-rs.
 
 [![npm version](https://img.shields.io/npm/v/hudi-typescript)](https://www.npmjs.com/package/hudi-typescript)
 [![license](https://img.shields.io/npm/l/hudi-typescript)](https://github.com/Lakehouse-Typescript/hudi-typescript/blob/main/LICENSE)
 [![TypeScript types](https://img.shields.io/npm/types/hudi-typescript)](https://www.npmjs.com/package/hudi-typescript)
 
-Read and write Apache Hudi tables with TypeScript or JavaScript. A Hudi table
-keeps rows in Parquet files, finds them by their keys, and records every
-change on a timeline. This package runs on Node.js, Bun, and Deno, reads tables
-in browsers, and shares tables with Spark and hudi-rs.
-
-[Quick start](#quick-start) · [Guide](#documentation) · [Development](#development) · [License](#license)
+[Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/hudi-typescript/blob/main/FEATURES.md) · [Guide](#documentation) · [Development](#development) · [License](#license)
 
 ## Quick start
 
