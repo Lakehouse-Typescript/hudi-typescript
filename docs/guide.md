@@ -300,6 +300,17 @@ for await (const { op, before, after, completionTime } of now.changes({ since: '
 }
 ```
 
+If rows share a key, deleting one still produces a delete event. A move between
+partitions produces a delete followed by an insert. When `changes()` compares
+files, it uses the commit sequence numbers to identify rows that stayed the
+same. Without meta columns it compares the full values, even if you select
+only a few columns.
+
+If several rows with one key change in the same file group, the reader pairs
+the remaining rows in file order. For exact before and after pairs in an
+ambiguous rewrite, enable `changeDataCapture` before writing and select only
+data columns so the reader can use the logged pairs.
+
 `history()` lists commits, compactions, cleans, and other actions, newest
 first. With `archived: true` it goes on into the archive.
 

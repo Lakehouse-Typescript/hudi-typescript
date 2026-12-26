@@ -316,7 +316,8 @@ export class GroupWriter {
         const newer = values.slice();
         if (metaWidth > 0) {
           newer[commitTime] = instant;
-          newer[seqno] = `${instant}_${fileNumber(token)}_${own.rows + row}`;
+          // Count updates across batches. A delete can make an input position overlap the next batch or the inserts at the end.
+          newer[seqno] = `${instant}_${fileNumber(token)}_${updates}`;
         }
         replaced.set(row, newer);
         updates++;

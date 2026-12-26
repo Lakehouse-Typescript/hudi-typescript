@@ -14,7 +14,7 @@ import { rowBuilder } from './row-values.js';
 import { commitRange, commitsWithin, selectColumns, sliceReader } from './scan.js';
 import type { RowMerge } from './scan.js';
 import type { Row } from './schema-builder.js';
-import { COMMIT_TIME_FIELD, fieldOf, RECORD_KEY_FIELD } from './schema.js';
+import { COMMIT_SEQNO_FIELD, COMMIT_TIME_FIELD, fieldOf, RECORD_KEY_FIELD } from './schema.js';
 import type { HudiField, HudiStruct } from './schema.js';
 import { rowKeys } from './slice-reader.js';
 import type { Batch, KeyOf } from './slice-reader.js';
@@ -61,14 +61,47 @@ interface GroupWork {
 
 const justBefore = (instant: string): string => String(BigInt(instant) - 1n).padStart(instant.length, '0');
 
+interface KeyChanges {
+  before: StoredRow[];
+  after: StoredRow[];
+}
+
+/** Without meta columns, match unchanged occurrences by their full values before pairing the rest in file order. */
+function removeUnchanged(group: KeyChanges): void {
+  const { before, after } = group;
+  if (before.length === 0 || after.length === 0) {return;}
+  // Index by scalar values only. Always check the whole row, including maps, byte arrays and other nested values.
+  const bucket = (row: StoredRow): string => JSON.stringify(row.map((value) => typeof value === 'object' ? null : String(value)));
+  const candidates = new Map<string, Set<StoredRow>>();
+  for (const row of after) {
+    const key = bucket(row);
+    const rows = candidates.get(key);
+    if (rows) {rows.add(row);} else {candidates.set(key, new Set([row]));}
+  }
+  const kept = new Set<StoredRow>();
+  group.before = before.filter((older) => {
+    const rows = candidates.get(bucket(older));
+    if (!rows) {return true;}
+    for (const row of rows) {
+      if (!sameValue(older, row)) {continue;}
+      rows.delete(row);
+      kept.add(row);
+      return false;
+    }
+    return true;
+  });
+  group.after = after.filter((row) => !kept.has(row));
+}
+
 /** Rows before and after one commit, for the file groups it wrote. */
 class CommitChanges {
   private readonly before: Snapshot;
   private readonly after: Snapshot;
-  /** The columns to read: those of the result, the key, and the commit time. */
+  /** The selected columns first, then those needed to identify unchanged rows. */
   private readonly columns: readonly HudiField[];
   private readonly keyOf: KeyOf;
   private readonly commitSlot: number;
+  private readonly sequenceSlot: number;
 
   constructor(
     private readonly snapshot: Snapshot, private readonly instant: StoredInstant, private readonly selected: readonly HudiField[],
@@ -79,7 +112,7 @@ class CommitChanges {
     const { config, stored } = snapshot;
     const columns = [...selected];
     // Without meta columns only the values tell whether a row changed.
-    const names = config.metaFields ? [RECORD_KEY_FIELD, COMMIT_TIME_FIELD] : stored.fields.map(({ name }) => name);
+    const names = config.metaFields ? [RECORD_KEY_FIELD, COMMIT_TIME_FIELD, COMMIT_SEQNO_FIELD] : stored.fields.map(({ name }) => name);
     for (const name of names) {
       const field = fieldOf(stored, name);
       if (field && !columns.some((column) => column.name === name)) {columns.push(field);}
@@ -87,6 +120,7 @@ class CommitChanges {
     this.columns = columns;
     this.keyOf = rowKeys(columns, config);
     this.commitSlot = columns.findIndex(({ name }) => name === COMMIT_TIME_FIELD);
+    this.sequenceSlot = columns.findIndex(({ name }) => name === COMMIT_SEQNO_FIELD);
   }
 
   private slices(snapshot: Snapshot, { partition, fileId }: GroupWork): Promise<FileSlice[]> {
@@ -94,7 +128,7 @@ class CommitChanges {
   }
 
   /** Whether the group may have less rows than before. */
-  async mayDelete(work: GroupWork): Promise<boolean> {
+  private async mayDelete(work: GroupWork): Promise<boolean> {
     const { replaced, stats } = work;
     // Rows in log files can turn into deletes when they are merged.
     if (replaced || stats.some(({ numDeletes, path }) => numDeletes > 0 || path.includes('.log.'))) {return true;}
@@ -118,52 +152,100 @@ class CommitChanges {
     return this.selected.map((_, slot) => columns[slot]?.[row]);
   }
 
-  /** Rows that the group had before the commit and lacks after it. */
-  async* deletes(work: GroupWork): AsyncGenerator<StoredChange, void, undefined> {
-    const { keyOf } = this;
-    const kept = new Set<string | number>();
+  /** A rewrite changes the file name but preserves the sequence number of each untouched row. */
+  private version(key: string | number, { columns }: Batch, row: number): string {
+    const sequence = String(columns[this.sequenceSlot]?.[row] ?? columns[this.commitSlot]?.[row]);
+    return `${sequence.length}:${sequence}${key}`;
+  }
+
+  /** Compare a file group in one pass, or emit deletes and writes separately across multiple groups. */
+  private async* compare(work: GroupWork, pass: 'deletes' | 'writes' | 'both'): AsyncGenerator<StoredChange, void, undefined> {
+    const deletes = pass !== 'writes';
+    const { keyOf, commitSlot, instant: { time } } = this;
+    const onlyInserts = !deletes && commitSlot >= 0 && work.stats.every(({ path, numInserts, numUpdateWrites, prevCommit }) =>
+      !path.includes('.log.') && numUpdateWrites === 0 && (numInserts > 0 || prevCommit === undefined || prevCommit === 'null'));
+    const kept = new Map<string, number>();
+    const written = new Map<string | number, KeyChanges>();
     if (!work.replaced) {
-      for await (const { rows, columns } of this.rows(this.after, work)) {for (let row = 0; row < rows; row++) {kept.add(keyOf(columns, row));}}
+      for await (const batch of this.rows(this.after, work)) {
+        for (let row = 0; row < batch.rows; row++) {
+          const current = commitSlot < 0 || batch.columns[commitSlot]?.[row] === time;
+          if (onlyInserts) {
+            if (current) {yield [undefined, this.rowAt(batch, row)];}
+            continue;
+          }
+          const key = keyOf(batch.columns, row);
+          if (!current) {
+            const version = this.version(key, batch, row);
+            kept.set(version, (kept.get(version) ?? 0) + 1);
+            continue;
+          }
+          let group = written.get(key);
+          if (!group) {group = { before: [], after: [] }; written.set(key, group);}
+          group.after.push(batch.columns.map((column) => column[row]));
+        }
+      }
     }
+    if (!deletes && written.size === 0) {return;}
     for await (const batch of this.rows(this.before, work)) {
       for (let row = 0; row < batch.rows; row++) {
-        if (!kept.has(keyOf(batch.columns, row))) {yield [this.rowAt(batch, row), undefined];}
+        const key = keyOf(batch.columns, row);
+        const group = written.get(key);
+        if (!deletes && !group) {continue;}
+        if (kept.size > 0) {
+          const version = this.version(key, batch, row);
+          const count = kept.get(version);
+          if (count) {
+            if (count === 1) {kept.delete(version);} else {kept.set(version, count - 1);}
+            continue;
+          }
+        }
+        if (group) {group.before.push(batch.columns.map((column) => column[row]));}
+        else {yield [this.rowAt(batch, row), undefined];}
+      }
+    }
+    if (commitSlot < 0) {
+      for (const group of written.values()) {
+        if (group.before.length !== group.after.length) {removeUnchanged(group);}
+      }
+    }
+    if (deletes) {
+      for (const { before, after } of written.values()) {
+        for (let row = after.length; row < before.length; row++) {yield [before[row], undefined];}
+      }
+    }
+    if (pass === 'deletes') {return;}
+    for (const { before, after } of written.values()) {
+      for (const [row, newer] of after.entries()) {
+        const older = before[row];
+        if (commitSlot < 0 && sameValue(older, newer)) {continue;}
+        yield [older, newer];
       }
     }
   }
 
-  /** Rows that the commit wrote to the group. */
-  async* writes(work: GroupWork): AsyncGenerator<StoredChange, void, undefined> {
-    const { keyOf, commitSlot, instant: { time } } = this;
-    const onlyInserts = work.stats.every(({ path, numInserts, numUpdateWrites, prevCommit }) =>
-      !path.includes('.log.') && numUpdateWrites === 0 && (numInserts > 0 || prevCommit === undefined || prevCommit === 'null'));
-    const updated = new Map<string | number, { readonly batch: Batch; readonly row: number }[]>();
-    for await (const batch of this.rows(this.after, work)) {
-      for (let row = 0; row < batch.rows; row++) {
-        if (commitSlot >= 0 && batch.columns[commitSlot]?.[row] !== time) {continue;}
-        if (onlyInserts && commitSlot >= 0) {yield [undefined, this.rowAt(batch, row)]; continue;}
-        const key = keyOf(batch.columns, row);
-        const known = updated.get(key);
-        if (known) {known.push({ batch, row });} else {updated.set(key, [{ batch, row }]);}
+  async* read(work: readonly GroupWork[]): AsyncGenerator<StoredChange, void, undefined> {
+    // A row that moves to another partition is a delete in one file group and an insert in another.
+    const logs = new Set<GroupWork>();
+    for (const group of work) {
+      const logged = await this.logged(group);
+      if (logged) {logs.add(group);}
+      else if (!await this.mayDelete(group)) {continue;}
+      else if (work.length === 1) {
+        yield* this.compare(group, 'both');
+        return;
       }
+      for await (const change of logged ?? this.compare(group, 'deletes')) {if (!change[1]) {yield change;}}
     }
-    if (updated.size === 0) {return;}
-    for await (const batch of this.rows(this.before, work)) {
-      for (let row = 0; row < batch.rows; row++) {
-        const key = keyOf(batch.columns, row);
-        const found = updated.get(key);
-        const newer = found?.shift();
-        if (!newer) {continue;}
-        if (found?.length === 0) {updated.delete(key);}
-        if (commitSlot < 0 && this.columns.every((_, slot) => sameValue(batch.columns[slot]?.[row], newer.batch.columns[slot]?.[newer.row]))) {continue;}
-        yield [this.rowAt(batch, row), this.rowAt(newer.batch, newer.row)];
-      }
+    for (const group of work) {
+      if (group.replaced) {continue;}
+      const changes = logs.has(group) ? await this.logged(group) : this.compare(group, 'writes');
+      for await (const change of changes ?? []) {if (change[1]) {yield change;}}
     }
-    for (const rows of updated.values()) {for (const { batch, row } of rows) {yield [undefined, this.rowAt(batch, row)];}}
   }
 
   /** The changes that a commit logged itself. Undefined if it did not log both sides of them. */
-  async logged({ partition, stats }: GroupWork): Promise<AsyncGenerator<StoredChange, void, undefined> | undefined> {
+  private async logged({ partition, stats }: GroupWork): Promise<AsyncGenerator<StoredChange, void, undefined> | undefined> {
     const { snapshot: { storage, versions, schema }, selected, instant: { time }, signal } = this;
     const paths = stats.flatMap(({ cdcStats }) => [...cdcStats ?? []]);
     if (paths.length === 0 || hasMetaColumns(selected) || stats.some(({ cdcStats }) => !cdcStats)) {return undefined;}
@@ -237,20 +319,7 @@ export async function* readChanges(
       if (!before) {return { ...source, op: 'insert', before: null, after: toRow(after as StoredRow) };}
       return after ? { ...source, op: 'update', before: toRow(before), after: toRow(after) } : { ...source, op: 'delete', before: toRow(before), after: null };
     };
-    const work = groupWork(stats, replaced);
-    // A row that moves to another partition is a delete in one file group and an insert in another.
-    const logs = new Map<GroupWork, true>();
-    for (const group of work) {
-      const logged = await reader.logged(group);
-      if (logged) {logs.set(group, true);}
-      if (!logged && !await reader.mayDelete(group)) {continue;}
-      for await (const change of logged ?? reader.deletes(group)) {if (!change[1]) {yield emit(change);}}
-    }
-    for (const group of work) {
-      if (group.replaced) {continue;}
-      const changes = logs.has(group) ? await reader.logged(group) : reader.writes(group);
-      for await (const change of changes ?? []) {if (change[1]) {yield emit(change);}}
-    }
+    for await (const change of reader.read(groupWork(stats, replaced))) {yield emit(change);}
   }
 }
 
