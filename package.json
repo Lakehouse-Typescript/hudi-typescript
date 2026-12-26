@@ -65,9 +65,11 @@
     "dist/",
     "docs/",
     "NOTICE",
-    "CHANGELOG.md"
+    "FEATURES.md"
   ],
   "bin": {
+    "hudi": "dist/cli.js",
+    "hudi-ts": "dist/cli.js",
     "hudi-typescript": "dist/cli.js"
   },
   "scripts": {

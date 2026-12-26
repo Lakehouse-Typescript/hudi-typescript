@@ -1,6 +1,4 @@
-# Changelog
-
-## 0.1.0 — unreleased
+# Hudi features
 
 - Create, open, read, and write copy-on-write and merge-on-read tables of
   Apache Hudi: `append`, `upsert`, `update`, `delete`, `overwrite`, and

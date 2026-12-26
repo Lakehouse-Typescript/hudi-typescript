@@ -5,10 +5,15 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, test } from 'node:test';
 import * as browser from '../dist/browser.js';
+import { R2BindingStorage } from '../dist/r2.js';
 import { main } from '../dist/cli.js';
 import { createTable, HudiError, MemoryStorage, openTable, s } from '../dist/index.js';
 
 const schema = s.struct({ id: s.string(), n: s.long(), bytes: s.binary().nullable() });
+
+test('Workers use the native R2 binding through the browser entry', () => {
+  assert.equal(browser.R2BindingStorage, R2BindingStorage);
+});
 
 test('the browser entry loads no module of Node.js', () => {
   const seen = new Set();
@@ -16,7 +21,7 @@ test('the browser entry loads no module of Node.js', () => {
     if (seen.has(file.href)) {return;}
     seen.add(file.href);
     for (const [, name] of readFileSync(file, 'utf8').matchAll(/^(?:import|export)\b[^'"]*?from ['"]([^'"]+)['"]|^import ['"]([^'"]+)['"]/gmu)) {
-      assert.ok(!name?.startsWith('node:'), `${file.pathname} loads ${name}`);
+      assert.ok(!name?.startsWith('node:') && !name?.startsWith('@aws-sdk/'), `${file.pathname} loads ${name}`);
       if (name?.startsWith('.')) {visit(new URL(name, file));}
     }
   };

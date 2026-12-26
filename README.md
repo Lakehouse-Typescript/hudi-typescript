@@ -13,6 +13,8 @@ in browsers, and shares tables with Spark and hudi-rs.
 
 ## Quick start
 
+The installed command is `hudi`. Its aliases are `hudi-ts` and `hudi-typescript`.
+
 Use Node.js 22.15 or later, Bun, or Deno. Install the package:
 
 ```sh
@@ -84,7 +86,7 @@ timestamp leaves the row untouched.
   and read them over HTTP. The `hudi-typescript/browser` entry reads tables in
   browsers and edge workers.
 - Use any `hoodie.*` setting by its own name as an option.
-- Inspect a table with `npx hudi-typescript inspect ./trips`.
+- Inspect a table with `npx hudi inspect ./trips`.
 
 It reads tables of Hudi 0.11 up to 1.2 (table versions 3 to 9) and writes
 versions 9 and 8, for Hudi 1.0 and later.
@@ -96,7 +98,7 @@ versions 9 and 8, for Hudi 1.0 and later.
   other engines.
 - [Parity tests](https://github.com/Lakehouse-Typescript/hudi-typescript/blob/main/parity/README.md):
   compare results with Spark and hudi-rs, and measure speed.
-- [Changelog](https://github.com/Lakehouse-Typescript/hudi-typescript/blob/main/CHANGELOG.md)
+- [Features](https://github.com/Lakehouse-Typescript/hudi-typescript/blob/main/FEATURES.md)
 
 ## Development
 

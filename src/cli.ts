@@ -1,15 +1,25 @@
 #!/usr/bin/env node
+import { createRequire } from 'node:module';
 import { realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { getHudiErrorCode, invalid } from './errors.js';
 import { openTable } from './table.js';
 
-const usage = `Usage:
-  hudi-typescript inspect <table> [--as-of <time>]
-  hudi-typescript read <table> [--columns a,b] [--where "a > 1"] [--limit 20] [--as-of <time>] [--since <time>]
+const invokedName = process.argv[1]?.split(/[\\/]/).pop();
+const cliName = invokedName === 'hudi-ts' || invokedName === 'hudi-typescript'
+  ? invokedName
+  : 'hudi';
 
-inspect prints what a table is made of as JSON. read prints one JSON object per row.`;
+const usage = `Usage:
+  ${cliName} inspect <table> [--as-of <time>]
+  ${cliName} read <table> [--columns a,b] [--where "a > 1"] [--limit 20] [--as-of <time>] [--since <time>]
+
+inspect prints what a table is made of as JSON. read prints one JSON object per row.
+
+Options:
+  -h, --help  Show this help
+  --version   Print the version`;
 
 function jsonValue(_key: string, value: unknown): unknown {
   if (typeof value === 'bigint') {return Number.isSafeInteger(Number(value)) ? Number(value) : value.toString();}
@@ -21,6 +31,11 @@ function jsonValue(_key: string, value: unknown): unknown {
 
 /** Runs one command, and prints its result with `print`. */
 export async function main(args: readonly string[], print: (text: string) => void | Promise<void>): Promise<void> {
+  if (args.length === 1 && args[0] === '--version') {
+    const { version } = createRequire(import.meta.url)('../package.json') as { version: string };
+    await print(version + '\n');
+    return;
+  }
   let parsed;
   try {
     parsed = parseArgs({ args: [...args], allowPositionals: true, options: {
@@ -28,7 +43,8 @@ export async function main(args: readonly string[], print: (text: string) => voi
       'as-of': { type: 'string' }, 'since': { type: 'string' }, 'help': { type: 'boolean', short: 'h' },
     } });
   } catch (error) {
-    throw invalid(`${error instanceof Error ? error.message : String(error)}\n\n${usage}`, error);
+    const message = error instanceof Error ? error.message : String(error);
+    throw invalid(`${message.split('. To specify a positional argument')[0]}\n\n${usage}`, error);
   }
   const { values: { columns, where, limit, since, help, 'as-of': asOf }, positionals: [command, location, ...others] } = parsed;
   if (help) {return print(`${usage}\n`);}

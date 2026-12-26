@@ -55,4 +55,6 @@ export { MemoryStorage } from './memory-storage.js';
 export type { ByteRange, HudiStorage, StorageEntry, StorageStat } from './storage.js';
 export { getHudiErrorCode, HudiError, UnsupportedHudiFeatureError } from './errors.js';
 export type { HudiErrorCode } from './errors.js';
+export { R2BindingStorage } from './r2-binding-storage.js';
+export type { R2BindingObject, R2BindingObjectBody, R2BindingStorageOptions, R2BucketBinding } from './r2-binding-storage.js';
 export type { HudiBaseFile } from './table-read.js';

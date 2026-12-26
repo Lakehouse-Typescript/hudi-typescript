@@ -470,7 +470,8 @@ which loads the SDK that you install next to this package:
 | Storage | Entry | Install |
 | --- | --- | --- |
 | Amazon S3 and compatible services | `hudi-typescript/s3` | `@aws-sdk/client-s3` |
-| Cloudflare R2 | `hudi-typescript/r2` | `@aws-sdk/client-s3`, or a bucket binding of a Worker |
+| Cloudflare R2 over S3 | `hudi-typescript/r2` | `@aws-sdk/client-s3` |
+| Cloudflare R2 in a Worker | `hudi-typescript/browser` | An R2 bucket binding |
 | Google Cloud Storage | `hudi-typescript/gcs` | `@google-cloud/storage` |
 | Azure Blob Storage, Data Lake Storage Gen2 | `hudi-typescript/azure` | `@azure/storage-blob` |
 
@@ -522,9 +523,17 @@ const published = await openRemote(new HttpStorage('https://example.com/trips', 
 console.log(await published.read({ limit: 10 }));
 ```
 
-In a Cloudflare Worker, open a table with
-`new R2BindingStorage({ binding: env.TABLES, prefix: 'trips' })` from
-`hudi-typescript/r2`.
+In a Cloudflare Worker, use the native bucket binding directly. Bind the R2
+bucket as `TABLES` and point `prefix` at the table folder.
+
+```ts
+import { openTable, R2BindingStorage, type R2BucketBinding } from 'hudi-typescript/browser';
+
+export async function readTrips(env: { TABLES: R2BucketBinding }) {
+  const table = await openTable(new R2BindingStorage({ binding: env.TABLES, prefix: 'trips' }));
+  return table.read({ limit: 10 });
+}
+```
 
 ## Column types
 
@@ -584,8 +593,8 @@ far they are to `onProgress`.
 ## Command line
 
 ```sh
-npx hudi-typescript inspect ./trips
-npx hudi-typescript read ./trips --columns id,fare --where "fare > 10" --limit 20
+npx hudi inspect ./trips
+npx hudi read ./trips --columns id,fare --where "fare > 10" --limit 20
 ```
 
 `inspect` prints the schema, indexes, savepoints, and latest commits as JSON.
