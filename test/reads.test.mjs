@@ -261,3 +261,41 @@ test('a positional merge can skip the record key unless the scan needs it', asyn
   const mixed = await changed.upsert([trip(4, 42, 4)], { 'hoodie.write.record.positions': false });
   assert.deepEqual((await mixed.read({ columns: ['fare'] })).slice(2, 5), [{ fare: 99 }, { fare: 3 }, { fare: 42 }]);
 });
+
+test('a damaged committed log cannot turn an update into an older value', async () => {
+  const storage = new MemoryStorage();
+  const table = await createTable(storage, s.struct({ id: s.string(), fare: s.double() }), { type: 'merge-on-read', recordKey: 'id' });
+  const first = await table.upsert([{ id: 'a', fare: 4.5 }]);
+  const updated = await first.upsert([{ id: 'a', fare: 5 }]);
+  const [, previous] = await updated.history();
+  const key = storage.keys().find((name) => !name.startsWith('.hoodie/') && name.includes('.log.'));
+  assert.ok(key);
+  const bytes = await storage.read(key);
+  const bad = bytes.slice();
+  bad[bad.length - 1] ^= 1;
+  await storage.replace(key, bad);
+  await assert.rejects((await openTable(storage)).read(), { code: 'CORRUPT_DATA' });
+  for (const contents of [bad, bytes.slice(0, -1), bytes.slice(0, 3), bytes.slice(0, 0)]) {
+    await storage.replace(key, contents);
+    const reopened = await openTable(storage, { metadataTable: false });
+    assert.deepEqual(await (await reopened.asOf(previous.instant)).read(), [{ id: 'a', fare: 4.5 }]);
+    await assert.rejects(reopened.read(), { code: 'CORRUPT_DATA' });
+  }
+  for (const contents of [bytes, new Uint8Array([...bytes, ...bytes.slice(0, 17)])]) {
+    await storage.replace(key, contents);
+    assert.deepEqual(await (await openTable(storage, { metadataTable: false })).read(), [{ id: 'a', fare: 5 }]);
+  }
+});
+
+test('a broken change log cannot drop committed change events', async () => {
+  const storage = new MemoryStorage();
+  const table = await createTable(storage, s.struct({ id: s.string(), n: s.integer() }), { recordKey: 'id', changeDataCapture: true });
+  const first = await table.upsert([{ id: 'a', n: 1 }]);
+  const updated = await first.upsert([{ id: 'a', n: 2 }]);
+  const key = storage.keys().find((name) => name.endsWith('.cdc'));
+  assert.ok(key);
+  const bytes = await storage.read(key);
+  bytes[bytes.length - 1] ^= 1;
+  await storage.replace(key, bytes);
+  await assert.rejects(Array.fromAsync(updated.changes()), { code: 'CORRUPT_DATA' });
+});

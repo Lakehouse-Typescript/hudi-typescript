@@ -2,7 +2,7 @@ import { compileRecordDecoder } from './avro-binary.js';
 import { openBaseFile } from './base-file.js';
 import { commitMetadata } from './commit-metadata.js';
 import type { WriteStat } from './commit-metadata.js';
-import { HudiError } from './errors.js';
+import { corrupt, HudiError } from './errors.js';
 import { parseDataFile } from './file-names.js';
 import type { LogFile } from './file-names.js';
 import type { FileSlice } from './file-view.js';
@@ -174,7 +174,12 @@ class CommitChanges {
     const [first] = files;
     if (!first) {return undefined;}
     async function* blocksOf(file: LogFile): ReturnType<typeof readLogBlocks> {
-      try {yield* readLogBlocks(storageSource(storage, file.path, file.size, signal));} catch (error) {
+      try {
+        for await (const block of readLogBlocks(storageSource(storage, file.path, file.size, signal))) {
+          if (block.kind === 'corrupt') {throw corrupt(`Corrupt block in ${file.path} at byte ${block.offset}`);}
+          yield block;
+        }
+      } catch (error) {
         if (!(error instanceof HudiError) || error.code !== 'FILE_NOT_FOUND') {throw error;}
         throw new HudiError('SNAPSHOT_UNAVAILABLE', `A clean removed the changes of commit ${time}. Read them from a later instant on`, { cause: error });
       }
