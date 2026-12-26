@@ -32,6 +32,15 @@ export interface TableState extends WriterOptions {
   readonly merge: RowMerge | undefined;
 }
 
+/** One current base file of a Copy-on-Write snapshot. Paths are relative to the table. */
+export interface HudiBaseFile {
+  readonly path: string;
+  readonly partition: string;
+  readonly fileId: string;
+  readonly instant: string;
+  readonly size: number;
+}
+
 type Names<RowType extends object> = readonly ReadColumnName<RowType>[];
 
 /** A table at one point of its timeline. It keeps returning the same rows while others write to the table. */
@@ -64,6 +73,23 @@ export class HudiTableReader<RowType extends object = Row> {
 
   /** The settings in `hoodie.properties`. */
   get properties(): Readonly<Record<string, string>> {return Object.fromEntries(this._config.properties);}
+
+  /** Lists the live base files of this Copy-on-Write snapshot without decoding rows. */
+  async planBaseFiles({ signal }: { readonly signal?: AbortSignal | undefined } = {}): Promise<HudiBaseFile[]> {
+    signal?.throwIfAborted();
+    if (this.type !== 'copy-on-write') {
+      throw new HudiError('UNSUPPORTED_FEATURE', 'Use scan() to include Merge-on-Read log records');
+    }
+    const slices = await this.present(signal, this._state.snapshot.slices({ signal }));
+    signal?.throwIfAborted();
+    return slices.map(({ base, logs }) => {
+      if (!base || logs.some((log) => !log.cdc)) {
+        throw new HudiError('UNSUPPORTED_FEATURE', 'This snapshot needs log records as well as base files');
+      }
+      const { path, partition, fileId, instant, size } = base;
+      return { path, partition, fileId, instant, size };
+    }).sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
+  }
 
   /**
    * The row with this key. The key is the value of the key column, or an object with all key columns. Where each partition has keys of

@@ -133,6 +133,13 @@ SQL filters take `=`, `<>`, `<`, `<=`, `>`, `>=`, `in`, `between`, `like`,
 `date_sub`, `to_date`, `to_timestamp`, `unix_timestamp`, `from_unixtime`, and
 `date_format`.
 
+On a Copy-on-Write table, `await trips.planBaseFiles()` lists the live files
+at `trips.instant`, sorted by table-relative path. Each entry includes the
+partition, file ID, write instant and size in bytes. Use
+`await (await trips.latest()).planBaseFiles()` to plan the newest snapshot.
+Keep the source files available until downstream readers finish. On a
+Merge-on-Read table, use `scan()` to apply the log records.
+
 Column vectors are the fastest way to read. Columns without nulls can be typed
 arrays:
 

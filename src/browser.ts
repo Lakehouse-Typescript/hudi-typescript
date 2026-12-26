@@ -55,3 +55,4 @@ export { MemoryStorage } from './memory-storage.js';
 export type { ByteRange, HudiStorage, StorageEntry, StorageStat } from './storage.js';
 export { getHudiErrorCode, HudiError, UnsupportedHudiFeatureError } from './errors.js';
 export type { HudiErrorCode } from './errors.js';
+export type { HudiBaseFile } from './table-read.js';
