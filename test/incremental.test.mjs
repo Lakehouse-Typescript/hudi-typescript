@@ -23,6 +23,25 @@ for (const type of ['copy-on-write', 'merge-on-read']) {
       assert.deepEqual(await third.read({ since: last.completionTime }), []);
     });
 
+    it('skips late rows that lose to a base row or an earlier update', async () => {
+      const first = await (await create({ type })).upsert([row('a', 10, 10n), row('b', 1), row('c', 1)]);
+      const second = await first.upsert([row('b', 20, 20n)]);
+      const [start] = await second.history();
+      const third = await second.upsert([row('a', 5, 5n), row('b', 15, 15n), row('c', 2, 2n)]);
+      assert.deepEqual(sorted(await third.read()), ['a 10', 'b 20', 'c 2']);
+      assert.deepEqual(await third.read({ since: start.completionTime, columns: ['id', 'n'] }), [{ id: 'c', n: 2 }]);
+    });
+
+    it('includes values from before the range in a custom merge', async () => {
+      const merge = (older, newer) => older && newer ? { ...newer, n: older.n + newer.n } : newer;
+      const table = await createTable(new MemoryStorage(), schema, { type, recordKey: 'id', merge });
+      const first = await table.upsert([row('a', 1)]);
+      const second = await first.upsert([row('a', 2)]);
+      const [start] = await second.history();
+      const third = await second.upsert([row('a', 4)]);
+      assert.deepEqual(await third.read({ since: start.completionTime }), [row('a', 7)]);
+    });
+
     it('starts at commits that are in the archive', async () => {
       const settings = { 'hoodie.clean.commits.retained': 1, 'hoodie.keep.min.commits': 2, 'hoodie.keep.max.commits': 3 };
       for (const tableVersion of [8, 9]) {

@@ -340,11 +340,13 @@ export class SliceReader {
     const { storage, timeline, until, within, signal, rules, custom } = this.plan;
     const changes = new Map<string | number, Change>();
     const keyOf = keyReader(this.keyNames, this.keySlots);
-    let blocks = await scanLogs(storage, slice.logs, { timeline, until, within, signal });
+    // Older rows can win by event time or contribute to a custom merge. Filter their commit times after merging.
+    const logRange = rules.mode === 'commit-time' && !rules.partial ? within : undefined;
+    let blocks = await scanLogs(storage, slice.logs, { timeline, until, within: logRange, signal });
     // An update of some columns is no row without the older values of the others.
     const partial = blocks.some(({ block }) => rules.partial !== undefined || block.header.get(Header.isPartial) === 'true');
-    const complete = !within || partial;
-    if (within && complete) {blocks = await scanLogs(storage, slice.logs, { timeline, until, signal });}
+    const complete = !logRange || partial;
+    if (logRange && partial) {blocks = await scanLogs(storage, slice.logs, { timeline, until, signal });}
     // Positions name single rows, which matters where the base file has a key more than once.
     const positional = blocks.every(({ block }) => hasPositions(block, slice.base));
     const required = positional ? this.byPosition : this.required;
