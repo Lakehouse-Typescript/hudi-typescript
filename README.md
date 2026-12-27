@@ -100,6 +100,12 @@ console.log(await first.read({ columns: ['fare'], where: "city = 'hanoi'" }));
 It reads tables of Hudi 0.11 up to 1.2 (table versions 3 to 9) and writes
 versions 9 and 8, for Hudi 1.0 and later.
 
+## Handle errors
+
+Import `HudiError` and `isHudiError` from
+`hudi-typescript/errors`. Use `isHudiError(error, 'COMMIT_CONFLICT')` to narrow a caught value and its
+`code` in TypeScript. The guard checks the error class and the exact code.
+
 ## Documentation
 
 - [Usage guide](https://github.com/Lakehouse-Typescript/hudi-typescript/blob/main/docs/guide.md):
