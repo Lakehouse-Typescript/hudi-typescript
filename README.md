@@ -6,9 +6,12 @@ Read and write Apache Hudi tables in TypeScript and JavaScript, with upserts, ti
 [![license](https://img.shields.io/npm/l/hudi-typescript)](https://github.com/Lakehouse-Typescript/hudi-typescript/blob/main/LICENSE)
 [![TypeScript types](https://img.shields.io/npm/types/hudi-typescript)](https://www.npmjs.com/package/hudi-typescript)
 
-[Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/hudi-typescript/blob/main/FEATURES.md) · [Guide](#documentation) · [Development](#development) · [License](#license)
+[Quick start](#quick-start) · [Workflows](#what-you-can-do) · [Features](https://github.com/Lakehouse-Typescript/hudi-typescript/blob/main/FEATURES.md) · [Guide](#documentation) · [Development](#development) · [License](#license)
 
 ## Quick start
+
+The trips example uses `id` to identify a record and `ts` to order updates.
+Keep the same ID when changing a fare so you can compare versions of one trip.
 
 The installed command is `hudi`. Its aliases are `hudi-ts` and `hudi-typescript`.
 
@@ -99,6 +102,11 @@ console.log(await first.read({ columns: ['fare'], where: "city = 'hanoi'" }));
 
 It reads tables of Hudi 0.11 up to 1.2 (table versions 3 to 9) and writes
 versions 9 and 8, for Hudi 1.0 and later.
+
+For tables with Lance base files, install `lance-typescript` alongside
+`hudi-typescript`. Open the Hudi table root with `openTable()` and use
+`read()` as above. Hudi selects the files for the requested snapshot and
+loads the Lance reader on demand.
 
 ## Handle errors
 
