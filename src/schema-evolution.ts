@@ -88,7 +88,11 @@ function highestId(type: HudiType): number {
   switch (type.type) {
     case 'array': return Math.max(type.elementId ?? -1, highestId(type.element));
     case 'map': return Math.max(type.valueId ?? -1, highestId(type.value));
-    case 'struct': return Math.max(-1, ...type.fields.map(({ id, type: inner }) => Math.max(id ?? -1, highestId(inner))));
+    case 'struct': {
+      let highest = -1;
+      for (const field of type.fields) {highest = Math.max(highest, field.id ?? -1, highestId(field.type));}
+      return highest;
+    }
     default: return -1;
   }
 }
@@ -235,8 +239,12 @@ const instantOf = (name: string): string => name.split(/[._]/u, 1)[0] as string;
 
 async function readHistory({ storage, commits }: Timeline, signal: AbortSignal | undefined): Promise<readonly EvolvedSchema[]> {
   const completed = new Set(commits.map(({ time }) => time));
-  const latest = (await storage.list(SCHEMA_FOLDER, signal)).map(({ name }) => name)
-    .filter((name) => isHistoryFile(name) && completed.has(instantOf(name))).sort().at(-1);
+  let latest: string | undefined;
+  for (const { name } of await storage.list(SCHEMA_FOLDER, signal)) {
+    if (isHistoryFile(name) && (latest === undefined || name > latest) && completed.has(instantOf(name))) {
+      latest = name;
+    }
+  }
   return latest === undefined ? [] : parseSchemaHistory(decodeUtf8(await storage.read(`${SCHEMA_FOLDER}/${latest}`, undefined, signal)));
 }
 
@@ -334,7 +342,9 @@ function adopted(schema: HudiStruct, before: EvolvedSchema, instant: string): Ev
 
 /** @internal Spark forgets the ids of dropped columns when it changes another one. A new column must not get them, because older files have them. */
 export function sparingIds(schema: EvolvedSchema, history: readonly EvolvedSchema[]): EvolvedSchema {
-  return { ...schema, maxId: Math.max(schema.maxId, ...history.map((version) => Math.max(version.maxId, highestId(version)))) };
+  let maxId = schema.maxId;
+  for (const version of history) {maxId = Math.max(maxId, version.maxId, highestId(version));}
+  return { ...schema, maxId };
 }
 
 /** The version that the last commit up to an instant names. */

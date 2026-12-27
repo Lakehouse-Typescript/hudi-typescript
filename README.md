@@ -18,7 +18,10 @@ Use Node.js 22.15 or later, Bun, or Deno. Install the package:
 npm install hudi-typescript
 ```
 
-Save this example as `example.mjs` in your app, then run `node example.mjs`.
+Save this example as `example.mjs` in a directory with room for a new
+`trips` table. Run `node example.mjs`. The result is `[{ id: 'a', fare: 5 }]`.
+The second upsert has a later `ts`, so the query sees the updated fare.
+The Paris trip falls outside the price filter.
 
 ```js
 import { createTable, s } from 'hudi-typescript';

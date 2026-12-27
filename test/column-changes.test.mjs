@@ -138,9 +138,11 @@ describe('changes of columns', () => {
     // Spark notes the highest id that is still there when it changes a column.
     const forgotten = highest - 3;
     for (const key of storage.keys().filter((name) => name.startsWith('.hoodie/.schema/'))) {
-      const { schemas } = JSON.parse(decodeUtf8(await storage.read(key)));
-      schemas[0].max_column_id = forgotten;
-      await storage.replace(key, encodeUtf8(JSON.stringify({ schemas })));
+      // Keep 17-digit version ids exact while changing only the latest max id.
+      const history = decodeUtf8(await storage.read(key));
+      const changed = history.replace(`"max_column_id":${highest}`, `"max_column_id":${forgotten}`);
+      assert.notEqual(changed, history);
+      await storage.replace(key, encodeUtf8(changed));
     }
     const commit = storage.keys().findLast((name) => name.startsWith('.hoodie/timeline/') && name.endsWith('commit'));
     const contents = Buffer.from(await storage.read(commit)).toString('latin1');
