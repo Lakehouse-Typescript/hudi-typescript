@@ -106,6 +106,28 @@ for (const type of ['copy-on-write', 'merge-on-read']) {
       assert.deepEqual(await moved.get('a'), row('a', 'y', 10, 2n));
     });
 
+    test('filters use the stored city when a global index keeps the original folder', async () => {
+      const first = await filled({ recordIndex: true });
+      const changed = row('a', 'z', 10, 2n);
+      const next = await first.upsert([changed], { 'hoodie.record.index.update.partition.path': false });
+      const table = await openTable(storages.get(next.location));
+      assert.deepEqual(await table.read({ columns: ['_hoodie_partition_path'], where: "id = 'a'" }), [{ _hoodie_partition_path: 'x' }]);
+      assert.deepEqual(await table.read({ where: "city = 'z'" }), [changed]);
+      assert.deepEqual(await table.read({ where: "city = 'x'" }), [start[1]]);
+      const fewer = await table.delete({ where: "city = 'z'" });
+      assert.deepEqual(await contents(fewer), ['b x 2', 'c y 3', 'd y 4']);
+      assert.deepEqual(await (await fewer.asOf(next.instant)).read({ where: "city = 'z'" }), [changed]);
+    });
+
+    test('a filter finds a changed partition column without metadata', async () => {
+      const table = await filled({ 'hoodie.metadata.enable': false });
+      const next = await table.upsert([row('a', 'z', 10, 2n)], {
+        'hoodie.index.type': 'GLOBAL_SIMPLE', 'hoodie.simple.index.update.partition.path': false,
+      });
+      const updated = await next.update({ where: "city = 'z'", values: { n: 11 } });
+      assert.deepEqual(await contents(updated), ['a z 11', 'b x 2', 'c y 3', 'd y 4']);
+    });
+
     test('update changes rows by a filter, also to another partition', async () => {
       const table = await filled();
       const next = await table.update({ where: 'n >= 2', values: ({ n }) => ({ n: n * 10 }) });

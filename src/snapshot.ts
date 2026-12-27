@@ -177,9 +177,10 @@ export class Snapshot {
 
   /** The slices that hold the table's rows, without those that cannot have a row for which the condition holds. */
   async slices({ condition, keys, baseOnly, groups: wanted, signal }: SliceQuery = {}): Promise<FileSlice[]> {
-    const { config, until } = this;
-    const isRelevant = (partition: string): boolean => !condition || condition.match(partitionRanges(config, partition)) !== 'none';
-    const partitions = (wanted ? [...wanted.keys()] : await this.partitions(signal)).filter(isRelevant);
+    const { until } = this;
+    const candidates = wanted ? [...wanted.keys()] : await this.partitions(signal);
+    const isRelevant = await this.partitionFilter(candidates, condition, baseOnly);
+    const partitions = candidates.filter(isRelevant);
     const [groups, { replaced, compactions }, cleaned] = await Promise.all([
       this.fileGroups(partitions, signal), this.changedGroups(signal), this.cleanedFiles(signal),
     ]);
@@ -193,6 +194,30 @@ export class Snapshot {
       this.checkPresent(slices, missing, new Map([...older, ...replaced]));
     }
     return condition ? this.prune(slices, condition, keys) : slices;
+  }
+
+  /** A global index can update a partition column while keeping the row in its old folder. */
+  private async partitionFilter(
+    partitions: readonly string[], condition: Condition | undefined, baseOnly: boolean | undefined,
+  ): Promise<(partition: string) => boolean> {
+    const { config, metadata, until } = this;
+    const all = () => true;
+    if (!condition || config.mergeRules().mode === 'custom') {return all;}
+    const columns = config.partitionFields.filter((name) => condition.paths.includes(name));
+    if (columns.length === 0) {return all;}
+    if (config.dropsPartitionColumns) {return (partition) => condition.match(partitionRanges(config, partition)) !== 'none';}
+    // Partition statistics describe the latest snapshot. Older reads can still use per-file statistics.
+    if (until !== END_OF_TIME || baseOnly || !metadata?.has(MetadataPartition.partitionStats)) {return all;}
+    try {
+      const stats = await metadata.partitionStats(partitions, columns);
+      return (partition) => condition.match((column, type) => {
+        const known = stats.get(partition)?.get(column);
+        return known && statsRange(known, type);
+      }) !== 'none';
+    } catch (error) {
+      if (error instanceof HudiError && error.code === 'FILE_NOT_FOUND') {return all;}
+      throw error;
+    }
   }
 
   /** Files the snapshot may need although a later clean removed them. */
@@ -281,7 +306,8 @@ export class Snapshot {
     const { config } = this;
     // A merge function can make up values.
     if (slices.length === 0 || config.mergeRules().mode === 'custom') {return slices;}
-    const paths = metadata.has(MetadataPartition.columnStats) ? condition.paths.filter((path) => !config.partitionFields.includes(path)) : [];
+    const fromFolder = config.dropsPartitionColumns;
+    const paths = metadata.has(MetadataPartition.columnStats) ? condition.paths.filter((path) => !fromFolder || !config.partitionFields.includes(path)) : [];
     const files = slices.flatMap(filesOf);
     const [stats, results] = await Promise.all([
       paths.length > 0 ? this.statistics(metadata, files, paths) : new Map<string, ReadonlyMap<string, ColumnStats>>(),
@@ -290,9 +316,9 @@ export class Snapshot {
     if (stats.size === 0 && results.size === 0) {return slices;}
     return slices.filter((slice) => {
       const own = filesOf(slice);
-      const folder = partitionRanges(config, slice.partition);
+      const folder = fromFolder ? partitionRanges(config, slice.partition) : undefined;
       return condition.match(
-        (column, type) => folder(column, type) ?? rangeOfAll(own, type, (path) => {
+        (column, type) => folder?.(column, type) ?? rangeOfAll(own, type, (path) => {
           const known = stats.get(path)?.get(column);
           return known && statsRange(known, type);
         }),
