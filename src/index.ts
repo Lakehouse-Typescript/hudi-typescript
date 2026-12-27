@@ -42,3 +42,4 @@ export type { ByteRange, HudiStorage, StorageEntry, StorageStat, TableLocation, 
 export { getHudiErrorCode, HudiCommitConflictError, HudiError, UnsupportedHudiFeatureError } from './errors.js';
 export type { HudiErrorCode } from './errors.js';
 export type { HudiBaseFile } from './table-read.js';
+export { isHudiError } from './error-catalog.js';

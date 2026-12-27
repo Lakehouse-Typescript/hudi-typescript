@@ -102,9 +102,10 @@ versions 9 and 8, for Hudi 1.0 and later.
 
 ## Handle errors
 
-Import `HudiError` and `isHudiError` from
-`hudi-typescript/errors`. Use `isHudiError(error, 'COMMIT_CONFLICT')` to narrow a caught value and its
-`code` in TypeScript. The guard checks the error class and the exact code.
+Import `HudiError` and `isHudiError` from `hudi-typescript` or
+`hudi-typescript/errors`. Use `isHudiError(error, 'COMMIT_CONFLICT')` to
+narrow a caught value and its `code` in TypeScript. The guard checks the error
+class and the exact code.
 
 ## Documentation
 
