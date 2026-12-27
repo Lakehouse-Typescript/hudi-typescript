@@ -69,6 +69,15 @@ Filters also keep microsecond boundaries on `s.timestampMillis()` and
 `at < timestamp '1970-01-01 00:00:00.000001'`. An equality filter for that
 timestamp leaves the row untouched.
 
+To compare snapshots, add this line after the final read. The first
+handle still returns the original fare. Including `city` in the predicate
+also identifies the partition to read.
+
+```js
+console.log(await first.read({ columns: ['fare'], where: "city = 'hanoi'" }));
+// [{ fare: 4.5 }]
+```
+
 ## What you can do
 
 - Create and open copy-on-write and merge-on-read tables, and `append`,
