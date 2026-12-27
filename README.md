@@ -124,6 +124,17 @@ npm ci
 npm test
 ```
 
+### Check floating-point file bounds
+
+Use the column range fixture when comparing files from different writers. It
+checks the upper bound for floating-point values and covers the convention
+used by hudi-rs.
+
+```sh
+npm run build
+node --test test/column-range.test.mjs
+```
+
 ## Lakehouse TypeScript ecosystem
 
 Open-source data infrastructure libraries for TypeScript and JavaScript.
