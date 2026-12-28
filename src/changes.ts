@@ -296,9 +296,11 @@ const hasMetaColumns = (columns: readonly HudiField[]): boolean => columns.some(
 export async function* readChanges(
   latest: Snapshot, { columns: names, since = 'earliest', until, signal, onProgress }: ChangeOptions, merge: RowMerge | undefined,
 ): AsyncGenerator<RowChange, void, undefined> {
+  signal?.throwIfAborted();
   const { timeline } = latest;
   const commits = (await commitsWithin(timeline, commitRange({ since, ...(until !== undefined && { until }) }, timeline)))
     .filter(({ time }) => time <= latest.until);
+  signal?.throwIfAborted();
   const last = commits.at(-1)?.time;
   if (last === undefined) {return;}
   const snapshot = last === latest.instant ? latest : latest.rowsBefore(last);
@@ -309,6 +311,7 @@ export async function* readChanges(
   for (const [index, commit] of commits.entries()) {
     signal?.throwIfAborted();
     onProgress?.({ operation: 'read', phase: 'reading', filesProcessed: index, filesTotal: commits.length, rowsProcessed });
+    signal?.throwIfAborted();
     const { stats, replaced, operation, compacted } = await commitMetadata(timeline, commit, signal);
     if (compacted || services.has(operation.toUpperCase())) {continue;}
     const { time: instant, completionTime = instant } = commit;
@@ -319,8 +322,13 @@ export async function* readChanges(
       if (!before) {return { ...source, op: 'insert', before: null, after: toRow(after as StoredRow) };}
       return after ? { ...source, op: 'update', before: toRow(before), after: toRow(after) } : { ...source, op: 'delete', before: toRow(before), after: null };
     };
-    for await (const change of reader.read(groupWork(stats, replaced))) {yield emit(change);}
+    for await (const change of reader.read(groupWork(stats, replaced))) {
+      signal?.throwIfAborted();
+      yield emit(change);
+      signal?.throwIfAborted();
+    }
   }
+  signal?.throwIfAborted();
 }
 
 function groupWork(stats: ReadonlyMap<string, readonly WriteStat[]>, replaced: ReadonlyMap<string, readonly string[]>): GroupWork[] {

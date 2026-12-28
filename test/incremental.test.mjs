@@ -11,6 +11,59 @@ const sorted = (rows) => rows.map(({ id, n }) => `${id} ${n}`).sort();
 
 for (const type of ['copy-on-write', 'merge-on-read']) {
   describe(`incremental reads of a ${type} table`, () => {
+    it('stops buffered rows, columnar batches and changes as soon as the reader aborts', async () => {
+      const empty = await create({ type });
+      const table = await empty.upsert([row('a', 1), row('b', 2), row('c', 3)]);
+      for (const start of [
+        (signal) => table.scan({ signal }),
+        (signal) => table.scan({ signal, limit: 1 }),
+        (signal) => table.scanColumnar({ signal, batchSize: 1 }),
+        (signal) => table.scanColumnar({ signal, limit: 1 }),
+        (signal) => table.changes({ signal }),
+      ]) {
+        const controller = new AbortController();
+        const stream = start(controller.signal);
+        assert.equal((await stream.next()).done, false);
+        const reason = new Error('reader stopped');
+        controller.abort(reason);
+        await assert.rejects(stream.next(), (error) => error === reason);
+        assert.equal((await stream.next()).done, true);
+      }
+      const reason = new Error('already stopped');
+      await assert.rejects(empty.changes({ signal: AbortSignal.abort(reason) }).next(), (error) => error === reason);
+    });
+
+    it('honors cancellation from a predicate or the final progress update', async () => {
+      const table = await (await create({ type })).upsert([row('a', 1), row('b', 2)]);
+      for (const method of ['read', 'readColumnar']) {
+        for (const callback of ['where', 'onProgress']) {
+          const controller = new AbortController();
+          const reason = new Error(callback);
+          let calls = 0;
+          const stop = () => {calls++; controller.abort(reason); return true;};
+          await assert.rejects(table[method]({ signal: controller.signal, [callback]: stop }), (error) => error === reason);
+          assert.equal(calls, 1);
+        }
+      }
+    });
+
+    it('reports cancellation during planning even when there are no files to read', async () => {
+      const empty = await create({ type });
+      for (const start of [
+        (signal) => empty.scan({ signal }).next(),
+        (signal) => empty.scanColumnar({ signal }).next(),
+        (signal) => empty.read({ signal }),
+        (signal) => empty.readColumnar({ signal }),
+        (signal) => empty.changes({ signal }).next(),
+      ]) {
+        const controller = new AbortController();
+        const pending = start(controller.signal);
+        const reason = new Error('cancelled during planning');
+        controller.abort(reason);
+        await assert.rejects(pending, (error) => error === reason);
+      }
+    });
+
     it('returns the rows that commits in a range wrote, as they were at its end', async () => {
       const first = await (await create({ type })).upsert([row('a', 1), row('b', 1), row('c', 1)]);
       const second = await first.upsert([row('b', 2, 2n), row('d', 2, 2n)]);

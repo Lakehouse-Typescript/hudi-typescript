@@ -588,7 +588,9 @@ try {
 | `UNSUPPORTED_FEATURE` | A feature or table version for another engine. |
 
 All calls take an `AbortSignal` as `signal`, and reads and writes report how
-far they are to `onProgress`.
+far they are to `onProgress`. When you abort a `scan`, `scanColumnar` or
+`changes` iterator between results, the next read rejects with the signal's
+reason, even when the next result is already in memory.
 
 ## Command line
 

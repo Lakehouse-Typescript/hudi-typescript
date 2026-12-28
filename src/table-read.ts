@@ -123,7 +123,11 @@ export class HudiTableReader<RowType extends object = Row> {
     options: ReadOptions<RowType, Columns> = {},
   ): AsyncGenerator<SelectedRow<RowType, Columns>, void, undefined> {
     for await (const { batch, build } of this.batches(options as ReadOptions)) {
-      for (let row = 0; row < batch.rows; row++) {yield build(batch.columns, row) as SelectedRow<RowType, Columns>;}
+      options.signal?.throwIfAborted();
+      for (let row = 0; row < batch.rows; row++) {
+        yield build(batch.columns, row) as SelectedRow<RowType, Columns>;
+        options.signal?.throwIfAborted();
+      }
     }
   }
 
@@ -169,10 +173,12 @@ export class HudiTableReader<RowType extends object = Row> {
     const scan = await this.plan(options as ReadOptions);
     const readers = scan.columns.map(({ type }) => valueReader(type));
     for await (const { rows, columns } of this.run(scan, options.signal)) {
+      options.signal?.throwIfAborted();
       for (let start = 0; start < rows; start += batchSize) {
         const end = Math.min(rows, start + batchSize);
         const vectors = scan.columns.map((_, slot) => slice(columns[slot] as ArrayLike<unknown>, start, end, readers[slot] as Convert));
         yield columnar(scan.columns, vectors, end - start);
+        options.signal?.throwIfAborted();
       }
     }
   }

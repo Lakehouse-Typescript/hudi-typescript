@@ -178,7 +178,11 @@ export async function planScan({ snapshot: latest, settings, merge, lookup }: Sc
   const build = rowTest && rowBuilder(required);
   return {
     slices: sortSlices(slices), reader, columns, limit, options,
-    test: rowTest && build && ((batch) => (row) => rowTest(build(batch.columns, row))),
+    test: rowTest && build && ((batch) => (row) => {
+      const keep = rowTest(build(batch.columns, row));
+      signal?.throwIfAborted();
+      return keep;
+    }),
   };
 }
 
@@ -224,10 +228,14 @@ const sliceBytes = ({ base, logs }: FileSlice): number => logs.reduce((sum, { si
 
 /** @internal The result of a scan, with the columns of the result in front. */
 export async function* scanBatches({ slices, reader, test, limit, options: { signal, onProgress } }: Scan): AsyncGenerator<Batch, void, undefined> {
+  signal?.throwIfAborted();
   let remaining = limit;
   let filesProcessed = 0;
   let rowsProcessed = 0;
-  const report = (): void => onProgress?.({ operation: 'read', phase: 'reading', filesProcessed, filesTotal: slices.length, rowsProcessed });
+  const report = (): void => {
+    onProgress?.({ operation: 'read', phase: 'reading', filesProcessed, filesTotal: slices.length, rowsProcessed });
+    signal?.throwIfAborted();
+  };
   const batches = inOrder(slices, sliceBytes, (slice) => reader.read(slice), () => {filesProcessed++; report();});
   for await (const batch of batches) {
     signal?.throwIfAborted();
@@ -241,5 +249,6 @@ export async function* scanBatches({ slices, reader, test, limit, options: { sig
     remaining -= kept.rows;
     yield kept;
   }
+  signal?.throwIfAborted();
 }
 
