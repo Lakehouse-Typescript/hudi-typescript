@@ -72,7 +72,8 @@
     "dist/",
     "docs/",
     "NOTICE",
-    "FEATURES.md"
+    "FEATURES.md",
+    "GUIDE.md"
   ],
   "bin": {
     "hudi": "dist/cli.js",
