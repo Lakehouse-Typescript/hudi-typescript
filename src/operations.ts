@@ -1,3 +1,4 @@
+import { predicateResult, requireSynchronous } from './callbacks.js';
 import type { Probe } from './data-writer.js';
 import type { Draft } from './draft.js';
 import { HudiError, invalid } from './errors.js';
@@ -195,6 +196,7 @@ async function insertNew<RowType extends object>(
 
 /** @internal */
 export async function upsert<RowType extends object>(context: WriteContext, rows: RowSource<RowType>, options: UpsertOptions<RowType> = {}): Promise<string | undefined> {
+  if (options.deleteWhen !== undefined && typeof options.deleteWhen !== 'function') {throw invalid('deleteWhen must be a function');}
   const held = new HeldRows(rows, options.deleteWhen);
   return write(context, options, (config) => {
     needsKey(config, 'upsert');
@@ -233,12 +235,21 @@ async function writeLocated(writer: TableWriter, batch: WriteBatch, rows: readon
   return writer.draft({ clashes: writer.clashes(batch, inserts) });
 }
 
+// A write can wait for a lock or retry on a newer schema. Keep the original
+// inputs for each attempt, including a key object reused by an iterator.
+function capture<T>(input: T): T {
+  if (input === null || typeof input !== 'object') {return input;}
+  requireSynchronous(input, 'Write input');
+  try {return structuredClone(input);} catch (error) {throw invalid('Expected a copyable write input', error);}
+}
+
 /** @internal */
 export async function deleteRows(context: WriteContext, options: DeleteOptions): Promise<string | undefined> {
-  const { where, keys, signal } = options;
+  const { keys, signal } = options;
+  const where = capture(options.where);
   if ((where === undefined) === (keys === undefined)) {throw invalid('delete takes either where or keys');}
-  const list = keys && (typeof keys === 'string' ? undefined : [...keys]);
-  if (keys !== undefined && !list) {throw invalid('keys has to be a list');}
+  if (keys !== undefined && (typeof keys === 'string' || typeof keys?.[Symbol.iterator] !== 'function')) {throw invalid('keys has to be a list');}
+  const list = keys && Array.from(keys, capture);
   return write(context, options, (config) => {
     if (list) {needsKey(config, 'delete with keys');}
     return { action: actionOf(config), operation: 'DELETE' };
@@ -285,9 +296,9 @@ async function matching(
     const groups = uniqueKeys ? await indexedGroups(source, condition, keys) : undefined;
     return { slices: await snapshot.slices({ condition, keys, groups, signal }), condition, keys, test: condition.tester(fields) };
   }
-  const build = rowBuilder(snapshot.schema.fields);
+  const build = rowBuilder(snapshot.schema.fields, { copy: true });
   const offset = fields.length - snapshot.schema.fields.length;
-  return { slices: await snapshot.slices({ signal }), test: (columns) => (row) => where(build(columns.slice(offset), row)) };
+  return { slices: await snapshot.slices({ signal }), test: (columns) => (row) => predicateResult(where(build(columns.slice(offset), row))) };
 }
 
 /** Finds the row groups where the filter holds for a row, by the columns that it is about. */
@@ -353,8 +364,10 @@ async function deleteWhere(
 function changeReader(schema: HudiStruct): (change: unknown) => { readonly slots: readonly number[]; readonly values: readonly unknown[] } {
   const readers = new Map<string, { slots: number[]; read: (row: unknown) => unknown[] }>();
   return (change) => {
+    requireSynchronous(change, 'values');
     if (!isRecord(change)) {throw invalid('values has to be an object, or a function that returns one');}
     const names = Object.keys(change).filter((name) => change[name] !== undefined);
+    if (names.length === 0) {throw invalid('update needs at least one column value');}
     const key = names.join('\n');
     let known = readers.get(key);
     if (!known) {
@@ -371,8 +384,10 @@ function changeReader(schema: HudiStruct): (change: unknown) => { readonly slots
 }
 
 /** @internal */
-export async function update(context: WriteContext, { where, values: given, ...options }: UpdateOptions): Promise<string | undefined> {
+export async function update(context: WriteContext, { where: filter, values: input, ...options }: UpdateOptions): Promise<string | undefined> {
   const { signal } = options;
+  const given = capture(input);
+  const where = capture(filter);
   if (typeof given !== 'function' && (!isRecord(given) || Object.keys(given).length === 0)) {throw invalid('update needs values');}
   return write(context, options, (config) => ({ action: actionOf(config), operation: 'UPSERT' }), async ({ writer, transaction }) => {
     const { snapshot, config } = transaction;
@@ -382,7 +397,7 @@ export async function update(context: WriteContext, { where, values: given, ...o
     const probe = probeOf(found);
     const read = changeReader(snapshot.schema);
     const fixed = typeof given === 'function' ? undefined : read(given);
-    const build = rowBuilder(fields);
+    const build = rowBuilder(fields, { copy: true });
     const isKey = new Set(config.recordKeyFields.map((name) => fieldOf(snapshot.schema, name) ? name : name.split('.')[0]));
     const batch = new WriteBatch(fields);
     const moved: number[] = [];

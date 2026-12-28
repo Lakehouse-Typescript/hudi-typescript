@@ -211,6 +211,16 @@ async function* incoming() {
 const streamed = await without.append(incoming());
 ```
 
+Use synchronous callbacks for row operations. Return `true` or `false` from
+`where` and `deleteWhen`. A `values` callback returns an object with the
+columns to change. Filters and updates each receive a fresh copy of the row,
+so an update applies only the fields you return.
+
+You can reuse a byte buffer in a row stream. The writer copies binary,
+fixed-width and inline blob values before asking for the next row.
+Updates capture object filters and values when you call `update`. A keyed
+delete captures each key before requesting the next one from an iterator.
+
 Each write is one commit, which readers see as a whole. A write that ends
 midway leaves the table as it was, and the next write removes its files.
 
@@ -504,8 +514,11 @@ after which a silent request counts as lost: a minute by default, and a second
 more for each 100 kB.
 
 `HttpStorage` reads tables behind a web server, with a `list` callback that
-says which files a folder has. `MemoryStorage` holds a table in memory, for
-tests. Any object with the methods of the `HudiStorage` interface is a storage.
+says which files a folder has. `MemoryStorage` holds a table in memory and
+copies the byte range supplied for each file. You can reuse a Node.js
+`Buffer` after writing it and edit the bytes returned by a read. The stored
+version keeps its original contents. Any object with the methods of the
+`HudiStorage` interface is a storage.
 
 ## Browsers and edge workers
 

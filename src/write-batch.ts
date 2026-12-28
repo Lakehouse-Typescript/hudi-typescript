@@ -1,3 +1,4 @@
+import { predicateResult } from './callbacks.js';
 import { invalid } from './errors.js';
 import { partitionKey } from './key-generator.js';
 import type { KeyGenerator } from './key-generator.js';
@@ -71,7 +72,7 @@ export class BatchReader<RowType extends object> {
         for (let index = 0; index < columns.length; index++) {(columns[index] as unknown[]).push(values[index]);}
         if (key) {keys.push(key(columns, at));}
         partitions.push(partition(columns, at));
-        if (isDelete?.(result.value) === true) {deleted.add(at);}
+        if (isDelete && predicateResult(isDelete(result.value), 'deleteWhen')) {deleted.add(at);}
         this.count++;
         if ((at & 0xffff) === 0) {signal?.throwIfAborted();}
       }

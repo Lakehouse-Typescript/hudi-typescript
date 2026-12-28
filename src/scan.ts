@@ -1,3 +1,4 @@
+import { predicateResult, requireSynchronous } from './callbacks.js';
 import { commitMetadata } from './commit-metadata.js';
 import { HudiError, invalid } from './errors.js';
 import type { FileSlice } from './file-view.js';
@@ -93,12 +94,13 @@ export type RowMerge<RowType extends object = Row> = (
 /** @internal */
 export function customMerge(merge: RowMerge): (columns: readonly HudiField[]) => CustomMerge {
   return (columns) => {
-    const build = rowBuilder(columns);
+    const build = rowBuilder(columns, { copy: true });
     const read = rowReader(columns);
     const toRow = (values: unknown[] | undefined): Row | undefined => values && build(values.map((value) => [value]), 0);
     return (older, newer) => {
       const result = merge(toRow(older), toRow(newer));
-      return result && read(result);
+      requireSynchronous(result, 'merge');
+      return result === undefined ? undefined : read(result);
     };
   };
 }
@@ -175,11 +177,11 @@ export async function planScan({ snapshot: latest, settings, merge, lookup }: Sc
   if (found) {groups = groups ? inBoth(groups, found) : found;}
   const reader = sliceReader(snapshot, required, { merge, condition, keys, signal, within: within && ((instant) => within.has(instant)) });
   const slices = limit === 0 || within?.size === 0 ? [] : await snapshot.slices({ condition, keys, baseOnly, groups, signal });
-  const build = rowTest && rowBuilder(required);
+  const build = rowTest && rowBuilder(required, { copy: true });
   return {
     slices: sortSlices(slices), reader, columns, limit, options,
     test: rowTest && build && ((batch) => (row) => {
-      const keep = rowTest(build(batch.columns, row));
+      const keep = predicateResult(rowTest(build(batch.columns, row)));
       signal?.throwIfAborted();
       return keep;
     }),

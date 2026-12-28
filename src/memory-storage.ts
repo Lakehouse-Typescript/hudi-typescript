@@ -12,7 +12,8 @@ export class MemoryStorage implements HudiStorage {
 
   #put(key: string, contents: Uint8Array): string {
     const version = ++this.#versions;
-    this.#files.set(checkKey(key), { contents: contents.slice(), modifiedAt: Date.now(), version });
+    // Buffer.slice() would let the caller change the file under an existing version.
+    this.#files.set(checkKey(key), { contents: new Uint8Array(contents), modifiedAt: Date.now(), version });
     return String(version);
   }
 

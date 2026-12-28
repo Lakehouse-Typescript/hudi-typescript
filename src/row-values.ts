@@ -14,15 +14,15 @@ const vectorArrays = { float: Float32Array, double: Float64Array, int8: Int8Arra
 function readVector({ dimension, element }: HudiVector): Convert {
   return (value) => {
     const bytes = value as Uint8Array;
-    const copy = bytes.slice().buffer;
+    const copy = new Uint8Array(bytes).buffer;
     return new vectorArrays[element](copy, 0, dimension);
   };
 }
 
-function readBlob(value: unknown): HudiBlob {
+function readBlob(value: unknown, copy: boolean): HudiBlob {
   const { data, reference } = value as { data: Uint8Array | null; reference: Record<string, unknown> | null };
   return {
-    data,
+    data: copy && data ? new Uint8Array(data) : data,
     reference: reference && {
       path: reference.external_path as string, offset: reference.offset as bigint | null, length: reference.length as bigint | null,
       managed: reference.managed as boolean,
@@ -31,31 +31,33 @@ function readBlob(value: unknown): HudiBlob {
 }
 
 /** @internal Turns internal values of a type into those that rows show. Never sees null. */
-export function valueReader(type: HudiType): Convert {
+export function valueReader(type: HudiType, copy = false): Convert {
   if (typeof type === 'string') {
     switch (type) {
       case 'date': return (value) => formatDate(value as number);
       case 'timestamp_millis': case 'timestamp_ntz_millis': return (value) => (value as bigint) * 1000n;
       case 'time_millis': return (value) => BigInt(value as number) * 1000n;
       case 'variant': return (value) => variantDecode.decodeVariant(value as { metadata: Uint8Array; value: Uint8Array });
-      case 'blob': return readBlob;
+      case 'binary': return copy ? copyBytes : same;
+      case 'blob': return (value) => readBlob(value, copy);
       default: return same;
     }
   }
   switch (type.type) {
     case 'decimal': return (value) => formatDecimal(value as bigint, type.scale);
+    case 'fixed': return copy ? copyBytes : same;
     case 'vector': return readVector(type);
     case 'array': {
-      const read = valueReader(type.element);
-      return read === same ? same : (value) => (value as unknown[]).map((item) => item === null ? null : read(item));
+      const read = valueReader(type.element, copy);
+      return !copy && read === same ? same : (value) => (value as unknown[]).map((item) => item === null ? null : read(item));
     }
     case 'map': {
-      const read = valueReader(type.value);
-      return read === same ? same
+      const read = valueReader(type.value, copy);
+      return !copy && read === same ? same
         : (value) => new Map([...value as Map<string, unknown>].map(([key, item]) => [key, item === null ? null : read(item)]));
     }
     case 'struct': {
-      const steps = type.fields.map(({ name, type: own }) => [name, valueReader(own)] as const);
+      const steps = type.fields.map(({ name, type: own }) => [name, valueReader(own, copy)] as const);
       return (value) => {
         const result: Row = {};
         for (const [name, read] of steps) {
@@ -75,9 +77,9 @@ function setValue(row: Row, name: string, value: unknown): void {
   else {row[name] = value;}
 }
 
-/** @internal Builds row objects from columns of internal values. */
-export function rowBuilder(fields: readonly HudiField[]): (columns: readonly ArrayLike<unknown>[], row: number) => Row {
-  const steps = fields.map(({ name, type }) => ({ name, read: valueReader(type) }));
+/** @internal Give callbacks their own nested values so edits stay separate from the stored columns. */
+export function rowBuilder(fields: readonly HudiField[], { copy = false } = {}): (columns: readonly ArrayLike<unknown>[], row: number) => Row {
+  const steps = fields.map(({ name, type }) => ({ name, read: valueReader(type, copy) }));
   return (columns, row) => {
     const result: Row = {};
     for (let index = 0; index < steps.length; index++) {
@@ -148,12 +150,16 @@ function takeVector(type: HudiVector, wrong: (value: unknown) => Error): Take {
   };
 }
 
+function copyBytes(value: unknown): Uint8Array {
+  return new Uint8Array(value as Uint8Array);
+}
+
 function takeBlob(wrong: (value: unknown) => Error): Take {
   return (value) => {
-    if (value instanceof Uint8Array) {return { type: 'INLINE', data: value, reference: null };}
+    if (value instanceof Uint8Array) {return { type: 'INLINE', data: copyBytes(value), reference: null };}
     if (!isRecord(value)) {throw wrong(value);}
     const { data = null, reference = null } = value;
-    if (data instanceof Uint8Array && reference === null) {return { type: 'INLINE', data, reference: null };}
+    if (data instanceof Uint8Array && reference === null) {return { type: 'INLINE', data: copyBytes(data), reference: null };}
     if (data !== null || !isRecord(reference) || typeof reference.path !== 'string') {throw wrong(value);}
     const { path, offset = null, length = null, managed = false } = reference;
     if (offset !== null && typeof offset !== 'bigint' || length !== null && typeof length !== 'bigint') {throw wrong(value);}
@@ -195,7 +201,10 @@ function typeWriter(type: HudiType, path: string): Take {
       case 'string': return check('text', (value) => typeof value === 'string');
       case 'uuid': return check('a UUID', (value) => typeof value === 'string' && uuidPattern.test(value));
       case 'boolean': return check('true or false', (value) => typeof value === 'boolean');
-      case 'binary': return check('a Uint8Array', (value) => value instanceof Uint8Array);
+      case 'binary': {
+        const take = check('a Uint8Array', (value) => value instanceof Uint8Array);
+        return (value) => copyBytes(take(value));
+      }
       case 'double': return check('a number', (value) => typeof value === 'number');
       case 'float': {
         const number = check('a number', (value) => typeof value === 'number');
@@ -253,7 +262,10 @@ function typeWriter(type: HudiType, path: string): Take {
         return unscaled;
       };
     }
-    case 'fixed': return check(`${type.size} bytes`, (value) => value instanceof Uint8Array && value.length === type.size);
+    case 'fixed': {
+      const take = check(`${type.size} bytes`, (value) => value instanceof Uint8Array && value.length === type.size);
+      return (value) => copyBytes(take(value));
+    }
     case 'enum': return check(`one of ${type.symbols.join(', ')}`, (value) => type.symbols.includes(value as string));
     case 'vector': return takeVector(type, expected(`${type.dimension} numbers`));
     case 'array': {
