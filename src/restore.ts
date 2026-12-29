@@ -167,6 +167,7 @@ async function run(context: WriteContext, { storage, timeline, settings }: Opene
 
 /** @internal Takes the table back to an earlier state, and every later commit with it. */
 export async function restore(context: WriteContext, to: TimeInput, options: ServiceOptions = {}): Promise<void> {
+  const target = to instanceof Date ? new Date(to) : to;
   const own = serviceContext(context, options);
-  await enter(own, (opened) => run(own, opened, toInstantTime(to, opened.timeline.config.zone)), { restores: true });
+  await enter(own, (opened) => run(own, opened, toInstantTime(target, opened.timeline.config.zone)), { restores: true });
 }

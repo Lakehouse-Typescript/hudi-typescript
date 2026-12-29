@@ -3,6 +3,7 @@
 [Project overview and quick start](README.md)
 
 - [Filter by an exact value](#filter-by-an-exact-value)
+- [Choose a composite record key](#choose-a-composite-record-key)
 - [What you can do](#what-you-can-do)
 - [Handle errors](#handle-errors)
 - [Documentation](#documentation)
@@ -29,6 +30,22 @@ Filters also keep microsecond boundaries on `s.timestampMillis()` and
 `s.timestampNtzMillis()` columns. A row stored at `0` microseconds matches
 `at < timestamp '1970-01-01 00:00:00.000001'`. An equality filter for that
 timestamp leaves the row untouched.
+
+## Choose a composite record key
+
+Use `recordKey: ['tenant', 'id']` when each pair has one interpretation in
+Hudi's `tenant:east,id:7` format. Commas and colons work in ordinary text.
+Hudi uses `__null__` for a null part and `__empty__` for an empty part.
+
+Writes, key lookups and deletes by key check that each pair is unambiguous.
+For example, both `['east,id:42', '7']` and `['east', '42,id:7']` would
+produce `tenant:east,id:42,id:7`. These inputs and literal marker strings
+in composite keys return `INVALID_ARGUMENT`.
+
+For arbitrary text, add a single string column such as
+`key: JSON.stringify([tenant, id])` and choose `recordKey: 'key'` when creating
+the table. Use the same encoding for every writer and lookup. Keep the
+original columns for filters.
 
 ## Compare snapshots
 

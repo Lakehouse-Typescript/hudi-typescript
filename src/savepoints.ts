@@ -57,12 +57,13 @@ export async function listSavepoints(timeline: Timeline, signal?: AbortSignal): 
 
 /** @internal */
 export async function savepoint(context: WriteContext, { at, comment = '', user = '', ...options }: SavepointOptions = {}): Promise<void> {
+  const target = at instanceof Date ? new Date(at) : at;
   const own = serviceContext(context, options);
   const { signal } = own;
   await enter(own, async ({ storage, timeline }) => {
     const { config } = timeline;
     const { zone } = config;
-    const wanted = at === undefined ? undefined : toInstantTime(at, zone);
+    const wanted = target === undefined ? undefined : toInstantTime(target, zone);
     const commit = timeline.commits.findLast(({ time }) => wanted === undefined || time <= wanted);
     if (!commit) {throw new HudiError('SNAPSHOT_UNAVAILABLE', wanted === undefined ? 'The table has no commit yet' : `The table has no commit at ${wanted}`);}
     const { time } = commit;
@@ -95,8 +96,9 @@ export function findSavepoint(timeline: Timeline, at: TimeInput): StoredInstant 
 
 /** @internal */
 export async function deleteSavepoint(context: WriteContext, at: TimeInput, options: ServiceOptions = {}): Promise<void> {
+  const target = at instanceof Date ? new Date(at) : at;
   await enter(serviceContext(context, options), async ({ storage, timeline }) => {
-    const { time, fileName } = findSavepoint(timeline, at);
+    const { time, fileName } = findSavepoint(timeline, target);
     await storage.remove(joinKey(timeline.config.timelineFolder, fileName));
     await new TimelineWriter(storage, timeline.config).withdraw(time, 'savepoint');
   });

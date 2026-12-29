@@ -19,6 +19,7 @@ import { encodeInstantFile } from './timeline-write.js';
 import type { Timeline } from './timeline.js';
 import type { Transaction } from './transaction.js';
 import type { WriteContext } from './write-context.js';
+import { capturePartitions } from './write-inputs.js';
 
 export interface CompactOptions<WriteRow extends object = Row> extends ServiceOptions {
   /** Only these partitions, given as folder names or as objects with the partition columns. */
@@ -109,7 +110,8 @@ async function carryOut(context: WriteContext, transaction: Transaction, plan: u
 }
 
 /** @internal Merges log files into new base files. Plans that others left come first. */
-export async function compact(context: WriteContext, options: CompactOptions = {}): Promise<void> {
+export async function compact(context: WriteContext, { partitions, ...options }: CompactOptions = {}): Promise<void> {
+  const wanted = partitions === undefined ? undefined : capturePartitions(partitions);
   const own = serviceContext(context, options);
   const { signal, onProgress } = own;
   const plan: PlanWork = {
@@ -124,7 +126,7 @@ export async function compact(context: WriteContext, options: CompactOptions = {
   const begun = await schedule(own, 'compaction', async (planning) => {
     const { snapshot: { timeline } } = planning;
     earlier = pendingPlans(timeline, 'compaction').map((instant) => instant.time);
-    return timeline.config.type === 'merge-on-read' ? planCompaction(planning, options.partitions, signal) : undefined;
+    return timeline.config.type === 'merge-on-read' ? planCompaction(planning, wanted, signal) : undefined;
   });
   if (begun) {await perform(own, begun, plan);}
   for (const time of earlier) {

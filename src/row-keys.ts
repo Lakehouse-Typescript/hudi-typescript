@@ -2,10 +2,11 @@ import { HudiError, invalid } from './errors.js';
 import { keyGenerator, partitionKey, recordKeys } from './key-generator.js';
 import { columnPath } from './ordering.js';
 import type { Condition } from './predicate.js';
+import { captureLiteral } from './read-options.js';
 import { valueWriter } from './row-values.js';
 import type { Row } from './schema-builder.js';
 import { fieldOf, kindOf, RECORD_KEY_FIELD } from './schema.js';
-import type { HudiField, HudiStruct } from './schema.js';
+import type { HudiField, HudiStruct, HudiType } from './schema.js';
 import type { Settings } from './settings.js';
 import type { TableConfig } from './table-config.js';
 import type { IndexChoice, Wanted } from './tagging.js';
@@ -27,13 +28,44 @@ interface RequestedKeys extends Wanted {
   position(key: string, partition: string): number | undefined;
 }
 
+function keyColumns(config: TableConfig, schema: HudiStruct) {
+  const top = (names: readonly string[]): string[] => [...new Set(names.map((name) => fieldOf(schema, name) ? name : name.split('.')[0] as string))];
+  return { keyNames: top(config.recordKeyFields), partitionNames: top(config.partitionSpec.map(({ name }) => name)) };
+}
+
+// A dotted key can refer to a date or a byte view inside a struct.
+function captureField(type: HudiType, value: unknown): unknown {
+  if (typeof type === 'string' || type.type !== 'struct' || !isRecord(value)) {return captureLiteral(value);}
+  const copy: Row = Object.create(null);
+  for (const key of Object.keys(value)) {
+    if (!fieldOf(type, key)) {copy[key] = value[key];}
+  }
+  for (const field of type.fields) {
+    if (Object.hasOwn(value, field.name)) {copy[field.name] = captureField(field.type, value[field.name]);}
+  }
+  return copy;
+}
+
+/** @internal Keep just the key and partition fields before an iterator can reuse the row. */
+export function captureKeys(config: TableConfig, schema: HudiStruct, keys: Iterable<RowKey>): RowKey[] {
+  const { keyNames, partitionNames } = keyColumns(config, schema);
+  const names = new Set([...keyNames, ...partitionNames]);
+  const fields = schema.fields.filter(({ name }) => names.has(name));
+  return Array.from(keys, (key) => {
+    if (!isRecord(key) || key instanceof Date) {return captureLiteral(key) as RowKey;}
+    const row: Row = Object.create(null);
+    for (const { name, type } of fields) {
+      if (name in key) {row[name] = captureField(type, key[name]);}
+    }
+    return row;
+  });
+}
+
 /** @internal Keys to look up and the partitions in which they match. */
 export function readKeys(
   config: TableConfig, settings: Settings, schema: HudiStruct, keys: Iterable<RowKey>, scope: IndexChoice['scope'],
 ): RequestedKeys {
-  const top = (names: readonly string[]): string[] => [...new Set(names.map((name) => fieldOf(schema, name) ? name : name.split('.')[0] as string))];
-  const keyNames = top(config.recordKeyFields);
-  const partitionNames = top(config.partitionSpec.map(({ name }) => name));
+  const { keyNames, partitionNames } = keyColumns(config, schema);
   const [only] = keyNames;
   const isPlain = (key: unknown): key is Row => isRecord(key) && !(key instanceof Date) && !(key instanceof Uint8Array);
   const list = Array.from(keys, (key): Row => {
@@ -52,7 +84,7 @@ export function readKeys(
     const required = keyNames.includes(field.name);
     columns[slot] = list.map((key, row) => required || given[row] ? take(key[field.name]) : undefined);
   }
-  const key = recordKeys(config, schema.fields, settings.get);
+  const key = recordKeys(config, schema.fields, settings.get, 'input');
   if (!key) {throw new HudiError('INVALID_OPERATION', 'Keys need a table with a recordKey');}
   const generator = withPartitions ? keyGenerator(config, schema.fields, settings.get) : undefined;
   const records = list.map((_, row) => key(columns, row));

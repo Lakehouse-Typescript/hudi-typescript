@@ -294,9 +294,11 @@ const hasMetaColumns = (columns: readonly HudiField[]): boolean => columns.some(
 
 /** @internal What commits did to the rows of a table, in the order of the commits and with deletes before other changes. */
 export async function* readChanges(
-  latest: Snapshot, { columns: names, since = 'earliest', until, signal, onProgress }: ChangeOptions, merge: RowMerge | undefined,
+  latest: Snapshot, options: ChangeOptions, merge: RowMerge | undefined,
 ): AsyncGenerator<RowChange, void, undefined> {
+  const { columns: selected, since = 'earliest', until, signal, onProgress } = options;
   signal?.throwIfAborted();
+  const names = Array.isArray(selected) ? [...selected] : selected;
   const { timeline } = latest;
   const commits = (await commitsWithin(timeline, commitRange({ since, ...(until !== undefined && { until }) }, timeline)))
     .filter(({ time }) => time <= latest.until);

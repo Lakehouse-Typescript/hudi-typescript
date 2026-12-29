@@ -104,6 +104,12 @@ for await (const row of trips.scan({ columns: ['id'] })) {
 `read()` returns an array, and `scan()` streams rows while it holds a few of
 them in memory.
 
+You can reuse a filter or column list across concurrent reads. `read()` and
+`readColumnar()` capture the selection when called. `scan()`, `scanColumnar()`
+and `changes()` capture their options on the first `next()`. The original
+`AbortSignal` stays active throughout the read. `getAll()` captures each key
+as the iterator yields it, so a generator can reuse one key object.
+
 A filter has one of three forms. The first two also skip partitions, files, and
 row groups that hold no matching row.
 
@@ -218,8 +224,11 @@ so an update applies only the fields you return.
 
 You can reuse a byte buffer in a row stream. The writer copies binary,
 fixed-width and inline blob values before asking for the next row.
-Updates capture object filters and values when you call `update`. A keyed
-delete captures each key before requesting the next one from an iterator.
+`update()` and `delete()` capture object filters and update values when you
+call them, including bytes from shared buffers. You can reuse the same
+object as you iterate over keys or partitions. Each call to `delete()`,
+`deletePartitions()`, `compact()` or `cluster()` copies each selection before
+requesting the next one.
 
 Each write is one commit, which readers see as a whole. A write that ends
 midway leaves the table as it was, and the next write removes its files.
@@ -414,7 +423,9 @@ kept = await kept.clean({ retainCommits: 5 });
 - `clean()` removes older files by commits, hours, or versions.
 
 A savepoint keeps the files of a commit until it is deleted. `restore()` takes
-the table back to an instant and removes every later commit:
+the table back to an instant and removes every later commit. When you pass a
+`Date` to `savepoint()`, `restore()` or `deleteSavepoint()`, each operation
+uses the time the date held at the start of the call.
 
 ```ts
 const saved = await kept.savepoint({ comment: 'before the import' });

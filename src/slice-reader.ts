@@ -97,8 +97,8 @@ const operationField: HudiField = { name: OPERATION_FIELD, type: 'string', nulla
 export type KeyOf = (columns: readonly ColumnVector[], row: number) => string | number;
 
 function keyReader(names: readonly string[], slots: readonly ColumnPath[]): KeyOf {
-  const read = (columns: readonly ColumnVector[], row: number, { slot, path, type }: ColumnPath): unknown =>
-    valueAt([(columns[slot] as ColumnVector)[row]], { slot: 0, path, type });
+  const read = (columns: readonly ColumnVector[], row: number, column: ColumnPath): unknown =>
+    valueAt([(columns[column.slot] as ColumnVector)[row]], { ...column, slot: 0 });
   const [first] = slots;
   if (!first) {throw corrupt('The table has no record key');}
   if (slots.length === 1) {

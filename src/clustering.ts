@@ -31,6 +31,7 @@ import { encodeInstantFile } from './timeline-write.js';
 import type { Transaction } from './transaction.js';
 import { gather } from './write-batch.js';
 import type { WriteContext } from './write-context.js';
+import { capturePartitions } from './write-inputs.js';
 
 export interface ClusterOptions<WriteRow extends object = Row> extends ServiceOptions {
   /**
@@ -236,7 +237,8 @@ async function checkUnchanged(now: Snapshot, plan: unknown, time: string, signal
 }
 
 /** @internal Writes the rows of file groups into new ones, which are bigger or sorted. Plans that others left come first. */
-export async function cluster(context: WriteContext, options: ClusterOptions = {}): Promise<void> {
+export async function cluster(context: WriteContext, { partitions, ...options }: ClusterOptions = {}): Promise<void> {
+  const wanted = partitions === undefined ? undefined : capturePartitions(partitions);
   const own = serviceContext(context, { ...clusterSettings(options), ...options });
   const { signal, onProgress } = own;
   const plan = (time: string): PlanWork => ({
@@ -254,7 +256,7 @@ export async function cluster(context: WriteContext, options: ClusterOptions = {
       throw new HudiError('INVALID_OPERATION', 'The files of a table with a bucket index cannot be clustered, because each one stands for a bucket');
     }
     earlier = pendingPlans(snapshot.timeline, 'clustering').map((instant) => instant.time);
-    return planClustering(planning, options.partitions, signal);
+    return planClustering(planning, wanted, signal);
   });
   if (begun) {await perform(own, begun, plan(begun.instant));}
   for (const time of earlier) {

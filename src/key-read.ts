@@ -3,7 +3,7 @@ import type { FileSlice } from './file-view.js';
 import type { LookupSource } from './index-lookup.js';
 import { mapParallel } from './parallel.js';
 import { Condition } from './predicate.js';
-import { needsKey, readKeys } from './row-keys.js';
+import { captureKeys, needsKey, readKeys } from './row-keys.js';
 import type { RowKey } from './row-keys.js';
 import { rowBuilder } from './row-values.js';
 import { selectColumns } from './scan.js';
@@ -14,11 +14,12 @@ import { chooseIndex, keyedRows, RowFinder } from './tagging.js';
 import type { IndexChoice } from './tagging.js';
 
 /** @internal Reads the rows with some keys, in the order of the keys. */
-export async function readByKeys(source: LookupSource, list: readonly RowKey[], names: readonly string[] | undefined): Promise<Row[]> {
+export async function readByKeys(source: LookupSource, input: Iterable<RowKey>, names: readonly string[] | undefined): Promise<Row[]> {
   const { snapshot, settings, merge, signal } = source;
   const { config, stored } = snapshot;
   needsKey(config, 'A read by key');
   const fields = selectColumns(snapshot, names);
+  const list = captureKeys(config, snapshot.schema, input);
   if (list.length === 0) {return [];}
   const definitions = await source.definitions();
   const choice = await chooseIndex(settings, snapshot, definitions);

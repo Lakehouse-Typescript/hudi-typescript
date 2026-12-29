@@ -1,4 +1,4 @@
-import type { RowFilter } from './predicate.js';
+import type { Predicate, RowFilter } from './predicate.js';
 import type { ProgressCallback } from './progress.js';
 import type { Row } from './schema-builder.js';
 
@@ -55,4 +55,31 @@ export type ColumnarScanOptions<
 export interface ColumnarBatch<RowType extends object = Row> {
   readonly columns: { readonly [Name in keyof RowType]: ArrayLike<RowType[Name]> };
   readonly rowCount: number;
+}
+
+/** @internal Copy dates and the visible bytes of a filter or key, including views into shared buffers. */
+export function captureLiteral(value: unknown): unknown {
+  if (value instanceof Uint8Array) {return new Uint8Array(value);}
+  if (value instanceof Date) {return new Date(value);}
+  return value;
+}
+
+// A condition is bound repeatedly, first to indexes and then to the files they select.
+function capturePredicate(item: Predicate): Predicate {
+  if (item.op === 'not') {return { op: 'not', predicate: capturePredicate(item.predicate) };}
+  if ('predicates' in item) {return { op: item.op, predicates: item.predicates.map(capturePredicate) };}
+  const copy = { ...item };
+  if (copy.options) {copy.options = { ...copy.options };}
+  if ('values' in copy && Array.isArray(copy.values)) {copy.values = copy.values.map(captureLiteral);}
+  if ('value' in copy) {copy.value = captureLiteral(copy.value);}
+  return copy;
+}
+
+/** @internal Keep callbacks and the cancellation signal live while the scan owns its filter and projection. */
+export function captureReadOptions({ columns, where, ...options }: ReadOptions): ReadOptions {
+  return {
+    ...options,
+    ...(columns !== undefined && { columns: Array.isArray(columns) ? [...columns] : columns }),
+    ...(where !== undefined && { where: typeof where === 'object' && where !== null ? capturePredicate(where) : where }),
+  };
 }

@@ -61,6 +61,7 @@ export class HudiTable<RowType extends object = Row, WriteRow extends object = R
   /** Runs a write and returns the table as it is then. */
   private async write(options: { readonly signal?: AbortSignal } | undefined, run: (context: WriteContext) => Promise<unknown>): Promise<HudiTable<RowType, WriteRow>> {
     const { snapshot: { storage }, merge, given, lock, uniqueKeys } = this._state;
+    const signal = options?.signal;
     let published: Published | undefined;
     await run({ storage, merge, given, lock, uniqueKeys, onPublished: (state) => {published = state;} });
     // A service that runs as a part of the upkeep is a commit of its own.
@@ -68,7 +69,7 @@ export class HudiTable<RowType extends object = Row, WriteRow extends object = R
       published = undefined;
       await maintain(next);
     }
-    return this.latest({ signal: options?.signal });
+    return this.latest({ signal });
   }
 
   /** Adds rows in new files, without a look at the rows that are there. Takes streams of any length. */

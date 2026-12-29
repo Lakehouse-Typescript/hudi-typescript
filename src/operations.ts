@@ -32,6 +32,7 @@ import { sameValue } from './values.js';
 import { BatchReader, markDeletes, mergeDuplicates, WriteBatch } from './write-batch.js';
 import type { RowSource } from './write-batch.js';
 import type { WriteContext } from './write-context.js';
+import { capture, capturePartitions } from './write-inputs.js';
 import { TableWriter } from './write.js';
 import type { GroupEdit } from './write.js';
 
@@ -99,11 +100,11 @@ async function write(
   context: WriteContext, options: WriteOptions, startOf: (config: TableConfig) => TransactionStart, work: (given: Work) => Promise<Draft | undefined>, canRepeat?: () => boolean,
 ): Promise<string | undefined> {
   const { metadata = {}, signal, onProgress } = options;
-  for (const [key, value] of Object.entries(metadata)) {
+  const extra = new Map(Object.entries(metadata));
+  for (const [key, value] of extra) {
     if (typeof value !== 'string') {throw invalid(`metadata.${key} has to be a text`);}
     if (key === 'schema' || key === 'latest_schema') {throw invalid(`metadata.${key} has a name that Hudi uses itself`);}
   }
-  const extra = new Map(Object.entries(metadata));
   const own: WriteContext = { ...context, given: new Map([...context.given, ...takeSettings(options)]), signal, onProgress };
   return transact(own, startOf, async (transaction) => {
     onProgress?.({ operation: 'write', phase: 'planning', filesProcessed: 0 });
@@ -196,12 +197,13 @@ async function insertNew<RowType extends object>(
 
 /** @internal */
 export async function upsert<RowType extends object>(context: WriteContext, rows: RowSource<RowType>, options: UpsertOptions<RowType> = {}): Promise<string | undefined> {
-  if (options.deleteWhen !== undefined && typeof options.deleteWhen !== 'function') {throw invalid('deleteWhen must be a function');}
-  const held = new HeldRows(rows, options.deleteWhen);
+  const { deleteWhen, signal } = options;
+  if (deleteWhen !== undefined && typeof deleteWhen !== 'function') {throw invalid('deleteWhen must be a function');}
+  const held = new HeldRows(rows, deleteWhen);
   return write(context, options, (config) => {
     needsKey(config, 'upsert');
     return { action: actionOf(config), operation: 'UPSERT' };
-  }, async ({ writer }) => upsertRows(writer, held, options.signal));
+  }, async ({ writer }) => upsertRows(writer, held, signal));
 }
 
 async function upsertRows<RowType extends object>(writer: TableWriter, held: HeldRows<RowType>, signal: AbortSignal | undefined): Promise<Draft | undefined> {
@@ -233,14 +235,6 @@ async function writeLocated(writer: TableWriter, batch: WriteBatch, rows: readon
   const inserts = [...rows.filter((row) => !placed.has(row) && !batch.deleted.has(row)), ...moved];
   await writer.write(batch, edits, inserts);
   return writer.draft({ clashes: writer.clashes(batch, inserts) });
-}
-
-// A write can wait for a lock or retry on a newer schema. Keep the original
-// inputs for each attempt, including a key object reused by an iterator.
-function capture<T>(input: T): T {
-  if (input === null || typeof input !== 'object') {return input;}
-  requireSynchronous(input, 'Write input');
-  try {return structuredClone(input);} catch (error) {throw invalid('Expected a copyable write input', error);}
 }
 
 /** @internal */
@@ -501,7 +495,7 @@ export async function overwrite<RowType extends object>(context: WriteContext, r
 
 /** @internal */
 export async function deletePartitions(context: WriteContext, partitions: Iterable<string | object>, options: WriteOptions = {}): Promise<string | undefined> {
-  const wanted = typeof partitions === 'string' ? [partitions] : [...partitions];
+  const wanted = capturePartitions(partitions);
   return write(context, options, () => ({ action: 'replacecommit', operation: 'DELETE_PARTITION', plan: replacePlan }), async ({ writer, transaction }) => {
     const paths = partitionFolders(transaction.settings, transaction.snapshot.schema, wanted);
     const slices = await slicesOf(transaction, paths);

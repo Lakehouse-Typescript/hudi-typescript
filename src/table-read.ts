@@ -8,6 +8,7 @@ import { indexedGroups } from './index-lookup.js';
 import type { LookupSource } from './index-lookup.js';
 import { readByKey, readByKeys } from './key-read.js';
 import { toInstantTime } from './instant.js';
+import { captureReadOptions } from './read-options.js';
 import type { ColumnarBatch, ColumnarScanOptions, KeyReadOptions, ReadColumnName, ReadOptions, SelectedRow, TimeInput } from './read-options.js';
 import { isOutdated } from './outdated.js';
 import type { RowKey } from './row-keys.js';
@@ -105,8 +106,8 @@ export class HudiTableReader<RowType extends object = Row> {
   async getAll<const Columns extends Names<RowType> = Names<RowType>>(
     keys: Iterable<RowKey>, { columns, signal }: KeyReadOptions<RowType, Columns> = {},
   ): Promise<SelectedRow<RowType, Columns>[]> {
-    if (typeof keys === 'string') {throw invalid('getAll takes a list of keys');}
-    return await this.present(signal, readByKeys(this.source(signal), [...keys], columns)) as SelectedRow<RowType, Columns>[];
+    if (typeof keys === 'string' || typeof keys?.[Symbol.iterator] !== 'function') {throw invalid('getAll takes a list of keys');}
+    return await this.present(signal, readByKeys(this.source(signal), keys, columns)) as SelectedRow<RowType, Columns>[];
   }
 
   /** All matching rows at once. */
@@ -122,11 +123,11 @@ export class HudiTableReader<RowType extends object = Row> {
   async* scan<const Columns extends Names<RowType> = Names<RowType>>(
     options: ReadOptions<RowType, Columns> = {},
   ): AsyncGenerator<SelectedRow<RowType, Columns>, void, undefined> {
-    for await (const { batch, build } of this.batches(options as ReadOptions)) {
-      options.signal?.throwIfAborted();
+    for await (const { batch, build, signal } of this.batches(options as ReadOptions)) {
+      signal?.throwIfAborted();
       for (let row = 0; row < batch.rows; row++) {
         yield build(batch.columns, row) as SelectedRow<RowType, Columns>;
-        options.signal?.throwIfAborted();
+        signal?.throwIfAborted();
       }
     }
   }
@@ -138,7 +139,8 @@ export class HudiTableReader<RowType extends object = Row> {
     return { snapshot, merge, signal, settings: new Settings(config, given), definitions: () => definitions ??= IndexDefinitions.load(storage, config, signal) };
   }
 
-  private plan(options: ReadOptions): Promise<Scan> {
+  private plan(input: ReadOptions): Promise<Scan> {
+    const options = captureReadOptions(input);
     const source = this.source(options.signal);
     return this.present(options.signal, planScan({ ...source, ...(this._state.uniqueKeys && { lookup: (condition, keys) => indexedGroups(source, condition, keys) }) }, options));
   }
@@ -152,7 +154,8 @@ export class HudiTableReader<RowType extends object = Row> {
     }
   }
 
-  private async* run(scan: Scan, signal: AbortSignal | undefined): AsyncGenerator<Batch, void, undefined> {
+  private async* run(scan: Scan): AsyncGenerator<Batch, void, undefined> {
+    const { signal } = scan.options;
     const batches = scanBatches(scan);
     try {
       for (let result = await this.present(signal, batches.next()); !result.done; result = await this.present(signal, batches.next())) {yield result.value;}
@@ -162,23 +165,25 @@ export class HudiTableReader<RowType extends object = Row> {
   private async* batches(options: ReadOptions) {
     const scan = await this.plan(options);
     const build = rowBuilder(scan.columns);
-    for await (const batch of this.run(scan, options.signal)) {yield { batch, build };}
+    for await (const batch of this.run(scan)) {yield { batch, build, signal: scan.options.signal };}
   }
 
   /** Matching rows in batches of one array per column. */
   async* scanColumnar<const Columns extends Names<RowType> = Names<RowType>>(
-    { batchSize = defaultBatch, ...options }: ColumnarScanOptions<RowType, Columns> = {},
+    options: ColumnarScanOptions<RowType, Columns> = {},
   ): AsyncGenerator<ColumnarBatch<SelectedRow<RowType, Columns>>, void, undefined> {
+    const { batchSize = defaultBatch } = options;
     if (!Number.isSafeInteger(batchSize) || batchSize < 1) {throw invalid('batchSize must be a whole number above 0');}
     const scan = await this.plan(options as ReadOptions);
+    const { signal } = scan.options;
     const readers = scan.columns.map(({ type }) => valueReader(type));
-    for await (const { rows, columns } of this.run(scan, options.signal)) {
-      options.signal?.throwIfAborted();
+    for await (const { rows, columns } of this.run(scan)) {
+      signal?.throwIfAborted();
       for (let start = 0; start < rows; start += batchSize) {
         const end = Math.min(rows, start + batchSize);
         const vectors = scan.columns.map((_, slot) => slice(columns[slot] as ArrayLike<unknown>, start, end, readers[slot] as Convert));
         yield columnar(scan.columns, vectors, end - start);
-        options.signal?.throwIfAborted();
+        signal?.throwIfAborted();
       }
     }
   }
@@ -191,7 +196,7 @@ export class HudiTableReader<RowType extends object = Row> {
     const readers = scan.columns.map(({ type }) => valueReader(type));
     const parts: ArrayLike<unknown>[][] = scan.columns.map(() => []);
     let rowCount = 0;
-    for await (const { rows, columns } of this.run(scan, options.signal)) {
+    for await (const { rows, columns } of this.run(scan)) {
       rowCount += rows;
       for (const [slot, list] of parts.entries()) {list.push(slice(columns[slot] as ArrayLike<unknown>, 0, rows, readers[slot] as Convert));}
     }

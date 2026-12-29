@@ -37,20 +37,26 @@ export interface ColumnPath {
   readonly slot: number;
   readonly path: readonly string[];
   readonly type: HudiType;
+  readonly nullable: boolean;
 }
 
 /** @internal Finds a column by its name or by a path such as `meta.ts`. */
 export function columnPath(columns: readonly HudiField[], name: string): ColumnPath | undefined {
   const exact = columns.findIndex((column) => column.name === name);
-  if (exact >= 0) {return { slot: exact, path: [], type: (columns[exact] as HudiField).type };}
+  if (exact >= 0) {
+    const { type, nullable } = columns[exact] as HudiField;
+    return { slot: exact, path: [], type, nullable };
+  }
   const [first, ...path] = name.split('.');
   const slot = columns.findIndex((column) => column.name === first);
-  let type = columns[slot]?.type;
+  let field = columns[slot];
+  let nullable = field?.nullable ?? false;
   for (const step of path) {
-    const parent = type;
-    type = typeof parent === 'object' && parent.type === 'struct' ? parent.fields.find((field) => field.name === step)?.type : undefined;
+    const parent = field?.type;
+    field = typeof parent === 'object' && parent.type === 'struct' ? parent.fields.find((child) => child.name === step) : undefined;
+    nullable ||= field?.nullable ?? false;
   }
-  return type === undefined || path.length === 0 ? undefined : { slot, path, type };
+  return field === undefined || path.length === 0 ? undefined : { slot, path, type: field.type, nullable };
 }
 
 /** @internal */

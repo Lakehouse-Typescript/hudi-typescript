@@ -9,7 +9,7 @@ import type { KeyGeneratorKind, PartitionColumn, TableConfig } from './table-con
 import { toHex } from './text.js';
 import { dateFormatter, dateParser } from './time-format.js';
 import type { Zone } from './time-format.js';
-import { floorDiv, formatDate, javaNumber } from './values.js';
+import { decimalLimit, floorDiv, formatDate, javaNumber, parseDate, parseDecimal } from './values.js';
 
 type Columns = readonly ArrayLike<unknown>[];
 /** A setting of the writer, of the table or of Hudi's defaults, in this order. */
@@ -148,11 +148,86 @@ function reader(path: ColumnPath): (columns: Columns, row: number) => unknown {
   return (columns, row) => valueAt([(columns[slot] as ArrayLike<unknown>)[row]], inner);
 }
 
-function compileKey(columns: readonly HudiField[], names: readonly string[], named: boolean, readable: boolean): KeyGenerator['key'] {
+const parseKeyTimestamp = dateParser('yyyy-MM-dd HH:mm:ss.SSS');
+
+// A separator inside a string can move a whole sequence of typed key fields.
+// Only count another split if each intervening value has its canonical wire text.
+function validKeyText({ type, nullable }: ColumnPath, text: string, readable: boolean): boolean {
+  if (text === '__null__') {return nullable;}
+  if (text === '__empty__') {return type === 'binary';}
+  if (typeof type === 'object') {
+    if (type.type === 'fixed') {return text.length === type.size * 2 && /^[\da-f]+$/u.test(text);}
+    if (type.type === 'enum') {return type.symbols.includes(text);}
+    if (type.type !== 'decimal' || text.length > type.precision + 16) {return false;}
+    try {
+      const value = parseDecimal(text, type.scale);
+      const limit = decimalLimit(type.precision);
+      return value > -limit && value < limit && javaDecimal(value, type.scale) === text;
+    } catch {return false;}
+  }
+  switch (type) {
+    case 'binary': return text.length % 2 === 0 && /^[\da-f]+$/u.test(text);
+    case 'uuid': return /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/iu.test(text);
+    case 'boolean': return text === 'true' || text === 'false';
+    case 'float': case 'double': return javaNumber(type === 'float' ? Math.fround(Number(text)) : Number(text), type === 'float') === text;
+    case 'date':
+      try {return formatDate(parseDate(text)) === text;} catch {return false;}
+    case 'timestamp': case 'timestamp_millis':
+      if (readable) {
+        const parsed = parseKeyTimestamp(text, undefined);
+        return parsed !== undefined && sqlTimestamp(parsed.ms) === text;
+      }
+  }
+  if (!/^(?:0|-?[1-9]\d{0,18})$/u.test(text)) {return false;}
+  const value = BigInt(text);
+  if (type === 'time_millis' || type === 'time_micros') {return value >= 0n && value < (type === 'time_millis' ? 86_400_000n : 86_400_000_000n);}
+  return BigInt.asIntN(type === 'int' ? 32 : 64, value) === value;
+}
+
+interface KeyPart {
+  name: string;
+  path: ColumnPath;
+  read: ReturnType<typeof reader>;
+  text: ReturnType<typeof keyText>;
+  checks: ((value: string) => boolean)[];
+}
+
+// Only a string can absorb a comma. Between two consecutive string fields
+// the entire block of separators must therefore move together, into either
+// string. Inspect those two values directly, without backtracking over keys.
+function checkBoundaries(parts: KeyPart[], readable: boolean): void {
+  let left: number | undefined;
+  for (const [right, part] of parts.entries()) {
+    if (part.path.type !== 'string') {continue;}
+    if (left !== undefined) {
+      const between = parts.slice(left + 1, right + 1);
+      const marker = `,${between[0]?.name}:`;
+      const rest = between.slice(1).map(({ name }, index) => ({ marker: `,${name}:`, path: (between[index] as KeyPart).path }));
+      const ambiguous = (text: string, before: boolean): boolean => {
+        // Empty strings have an explicit marker, so both outer values need text.
+        candidate: for (let at = text.indexOf(marker, before ? 1 : 0); at !== -1; at = text.indexOf(marker, at + marker.length)) {
+          let start = at + marker.length;
+          for (const next of rest) {
+            const end = text.indexOf(',', start);
+            if (end < 0 || !text.startsWith(next.marker, end) || !validKeyText(next.path, text.slice(start, end), readable)) {continue candidate;}
+            start = end + next.marker.length;
+          }
+          if (before || start < text.length) {return true;}
+        }
+        return false;
+      };
+      (parts[left] as KeyPart).checks.push((value) => ambiguous(value, true));
+      part.checks.push((value) => ambiguous(value, false));
+    }
+    left = right;
+  }
+}
+
+function compileKey(columns: readonly HudiField[], names: readonly string[], named: boolean, readable: boolean, input: boolean): KeyGenerator['key'] {
   if (names.length === 0) {return undefined;}
-  const parts = names.map((name) => {
+  const parts = names.map<KeyPart>((name) => {
     const path = pathOf(columns, name, 'Record key');
-    return { name, read: reader(path), text: keyText(path.type, name, readable) };
+    return { name, path, read: reader(path), text: keyText(path.type, name, readable), checks: [] };
   });
   const [only] = parts;
   if (!named && only) {
@@ -163,14 +238,19 @@ function compileKey(columns: readonly HudiField[], names: readonly string[], nam
       return text;
     };
   }
+  const composite = input && parts.length > 1;
+  if (composite) {checkBoundaries(parts, readable);}
   return (batch, row) => {
     let result = '';
     let filled = false;
-    for (const { name, read, text } of parts) {
+    for (const { name, read, text, checks } of parts) {
       const value = read(batch, row);
       let part = '__null__';
       if (value !== null && value !== undefined) {
         part = text(value);
+        if (composite && (part === '__null__' || part === '__empty__' || (checks.length && part.includes(',') && checks.some((check) => check(part))))) {
+          throw invalid(`Row ${row} has an ambiguous composite record key in column ${name}. Use a single encoded key for these values`);
+        }
         if (part === '') {part = '__empty__';} else {filled = true;}
       }
       result += `${result && ','}${name}:${part}`;
@@ -189,7 +269,7 @@ export function partitionKey(partition: string, key: string): string {
 }
 
 /** @internal Makes record keys. Undefined for tables without them. `columns` need only be those of the key. */
-export function recordKeys(config: TableConfig, columns: readonly HudiField[], setting: Setting = (key) => config.get(key)): KeyGenerator['key'] {
+export function recordKeys(config: TableConfig, columns: readonly HudiField[], setting: Setting = (key) => config.get(key), source: 'stored' | 'input' = 'stored'): KeyGenerator['key'] {
   const { recordKeyFields, partitionSpec } = config;
   const kind = config.keyGenerator ?? inferKeyGenerator(recordKeyFields.length, partitionSpec);
   if (kind === 'user-provided') {
@@ -197,13 +277,13 @@ export function recordKeys(config: TableConfig, columns: readonly HudiField[], s
   }
   const flag = (key: string): boolean => setting(key)?.toLowerCase() === 'true';
   const named = recordKeyFields.length > 1 || kind === 'complex' && !flag('hoodie.write.complex.keygen.new.encoding');
-  return compileKey(columns, recordKeyFields, named, flag(LOGICAL_TIMES));
+  return compileKey(columns, recordKeyFields, named, flag(LOGICAL_TIMES), source === 'input');
 }
 
 /** @internal Compiles the key generator of a table for rows with these columns. */
 export function keyGenerator(config: TableConfig, columns: readonly HudiField[], setting: Setting = (key) => config.get(key)): KeyGenerator {
   const { recordKeyFields, partitionSpec } = config;
-  const key = recordKeys(config, columns, setting);
+  const key = recordKeys(config, columns, setting, 'input');
   const kind = config.keyGenerator ?? inferKeyGenerator(recordKeyFields.length, partitionSpec);
   const flag = (name: string): boolean => setting(name)?.toLowerCase() === 'true';
   const readable = flag(LOGICAL_TIMES);
