@@ -13,7 +13,7 @@ import type { ColumnarBatch, ColumnarScanOptions, KeyReadOptions, ReadColumnName
 import { isOutdated } from './outdated.js';
 import type { RowKey } from './row-keys.js';
 import { rowBuilder, valueReader } from './row-values.js';
-import { planScan, scanBatches } from './scan.js';
+import { planScan, scanBatches, selectColumns } from './scan.js';
 import type { RowMerge, Scan } from './scan.js';
 import type { Row } from './schema-builder.js';
 import type { HudiField, HudiStruct } from './schema.js';
@@ -43,6 +43,11 @@ export interface HudiBaseFile {
 }
 
 type Names<RowType extends object> = readonly ReadColumnName<RowType>[];
+
+interface ColumnarFormat<Result> {
+  readonly readers: readonly Convert[];
+  build(vectors: readonly ArrayLike<unknown>[], rowCount: number): Result;
+}
 
 /** A table at one point of its timeline. It keeps returning the same rows while others write to the table. */
 export class HudiTableReader<RowType extends object = Row> {
@@ -169,20 +174,36 @@ export class HudiTableReader<RowType extends object = Row> {
   }
 
   /** Matching rows in batches of one array per column. */
-  async* scanColumnar<const Columns extends Names<RowType> = Names<RowType>>(
+  scanColumnar<const Columns extends Names<RowType> = Names<RowType>>(
     options: ColumnarScanOptions<RowType, Columns> = {},
   ): AsyncGenerator<ColumnarBatch<SelectedRow<RowType, Columns>>, void, undefined> {
+    return this._scanColumnar(options as ColumnarScanOptions, (fields) => ({
+      readers: fields.map(({ type }) => valueReader(type)),
+      build: (vectors, rows) => columnar<SelectedRow<RowType, Columns>>(fields, vectors, rows),
+    }));
+  }
+
+  /** @internal The projection of this snapshot, including requested Hudi metadata. */
+  _selectColumns(names: readonly string[] | undefined): readonly HudiField[] {
+    return selectColumns(this._state.snapshot, names);
+  }
+
+  /** @internal A format can consume native values, such as unscaled decimals, before conversion to row values. */
+  async* _scanColumnar<Result>(
+    options: ColumnarScanOptions, format: (fields: readonly HudiField[]) => ColumnarFormat<Result>,
+  ): AsyncGenerator<Result, void, undefined> {
     const { batchSize = defaultBatch } = options;
     if (!Number.isSafeInteger(batchSize) || batchSize < 1) {throw invalid('batchSize must be a whole number above 0');}
-    const scan = await this.plan(options as ReadOptions);
+    const scan = await this.plan(options);
     const { signal } = scan.options;
-    const readers = scan.columns.map(({ type }) => valueReader(type));
+    signal?.throwIfAborted();
+    const { readers, build } = format(scan.columns);
     for await (const { rows, columns } of this.run(scan)) {
       signal?.throwIfAborted();
       for (let start = 0; start < rows; start += batchSize) {
         const end = Math.min(rows, start + batchSize);
         const vectors = scan.columns.map((_, slot) => slice(columns[slot] as ArrayLike<unknown>, start, end, readers[slot] as Convert));
-        yield columnar(scan.columns, vectors, end - start);
+        yield build(vectors, end - start);
         signal?.throwIfAborted();
       }
     }

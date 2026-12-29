@@ -1,16 +1,18 @@
-# Hudi TypeScript — Read and write Apache Hudi tables
+# Hudi TypeScript
 
-Upsert records, query earlier snapshots and read incremental changes in Apache Hudi. Write tables from Node.js, Bun or Deno and read them in browsers, Spark or hudi-rs.
+Update Apache Hudi records by key, read an earlier snapshot or follow changes since a commit. Write tables in TypeScript or JavaScript on Node.js, Bun or Deno. You can also read them in browsers, Spark or hudi-rs.
 
 Node.js 22.15+ · [`hudi-typescript` on npm](https://www.npmjs.com/package/hudi-typescript) · [Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/hudi-typescript/blob/main/FEATURES.md) · [Guide](https://github.com/Lakehouse-Typescript/hudi-typescript/blob/main/GUIDE.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE) · [Notice](NOTICE)
 
 ## Quick start
 
+Install the package in a fresh directory.
+
 ```sh
 npm install hudi-typescript
 ```
 
-Save this as `example.mjs` in a fresh directory. Each trip has a stable `id`, and `ts` determines which fare is current.
+Save this as `example.mjs`. The `trips` table uses `id` to identify each trip and `ts` to choose its latest fare.
 
 ```js
 import { createTable, s } from 'hudi-typescript';
@@ -38,7 +40,7 @@ const second = await first.upsert([{ id: 'a', city: 'hanoi', fare: 5, ts: 2 }]);
 console.log(await second.read({ columns: ['id', 'fare'], where: 'fare < 10' }));
 ```
 
-Run `node example.mjs`. The query returns `[{ id: 'a', fare: 5 }]`. The second upsert raises the Hanoi fare from 4.5 to 5, and the filter selects trips below 10.
+Run `node example.mjs` to get `[{ id: 'a', fare: 5 }]`. The second upsert changes the Hanoi fare from 4.5 to 5. The Paris fare is 12, so only Hanoi matches `fare < 10`.
 
 ## Guides
 

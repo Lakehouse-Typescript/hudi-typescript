@@ -8,6 +8,8 @@
 - Read table versions 3 to 9, and write versions 9 and 8.
 - Read with column selection and SQL filters, as rows or as column vectors, and
   look rows up by key.
+- Stream [Apache Arrow record batches](docs/guide.md#apache-arrow-record-batches)
+  from a snapshot or a range of commits, with exact `int64` keys and fixed-size vectors.
 - Travel in time, read commits since a point in time, and follow changes with
   the row before and after.
 - Compact, cluster, clean, savepoint, restore, and archive, by call or on their

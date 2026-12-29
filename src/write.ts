@@ -25,6 +25,7 @@ import { checkNotClustering, chooseIndex, keysDeletedInLogs, logsHave, RowFinder
 import type { IndexChoice } from './tagging.js';
 import type { Transaction } from './transaction.js';
 import type { WriteBatch } from './write-batch.js';
+import type { WriteContext } from './write-context.js';
 
 /** @internal What happens to one file group. */
 export interface GroupEdit {
@@ -59,7 +60,7 @@ export class TableWriter {
   private rowsWritten = 0;
 
   private constructor(
-    readonly transaction: Transaction, readonly index: IndexChoice, private readonly merge: RowMerge | undefined,
+    readonly transaction: Transaction, readonly index: IndexChoice, private readonly merge: RowMerge | undefined, private readonly uniqueKeys: boolean,
     private readonly clustering: ReadonlyMap<string, string>, private readonly compacting: ReadonlySet<string>, private readonly onProgress: ProgressCallback | undefined,
   ) {
     const { settings, config, snapshot, definitions, signal } = transaction;
@@ -79,13 +80,13 @@ export class TableWriter {
     this.storedMerger = new Merger(rules, this.groups.stored, custom?.(this.groups.stored));
   }
 
-  static async for(transaction: Transaction, merge: RowMerge | undefined, onProgress?: ProgressCallback): Promise<TableWriter> {
+  static async for(transaction: Transaction, { merge, uniqueKeys = false }: Pick<WriteContext, 'merge' | 'uniqueKeys'>, onProgress?: ProgressCallback): Promise<TableWriter> {
     const { settings, snapshot, definitions, signal } = transaction;
     if (snapshot.schema.fields.length === 0) {throw invalid('The table has no columns yet. Create it with a schema');}
     const [index, clustering, compactions] = await Promise.all([
       chooseIndex(settings, snapshot, definitions), pendingClusterings(snapshot.timeline, signal), pendingCompactions(snapshot.timeline, signal),
     ]);
-    return new TableWriter(transaction, index, merge, clustering, new Set(compactions.keys()), onProgress);
+    return new TableWriter(transaction, index, merge, uniqueKeys, clustering, new Set(compactions.keys()), onProgress);
   }
 
   get fields(): readonly HudiField[] {return this.format.schema.fields;}
@@ -199,6 +200,8 @@ export class TableWriter {
     const removals = [...gone];
     const known = this.finder.places.get(slice);
     if (!known) {
+      // A partition move or an overwrite can put two occurrences of a key in one bucket.
+      if (this.buckets && !this.uniqueKeys) {return this.logRows(slice, batch, { rows, removals });}
       await this.log(slice, batch, { rows, removals });
       return true;
     }
@@ -221,6 +224,7 @@ export class TableWriter {
    */
   private async loggable(slice: FileSlice, batch: WriteBatch, edit: GroupEdit): Promise<GroupEdit | undefined> {
     const { transaction: { snapshot, signal }, merge, index, compacting } = this;
+    if (!this.groups.canLogDeletes(batch, edit.rows)) {return undefined;}
     if (index.kind === 'records' || compacting.has(groupKey(slice.partition, slice.fileId)) || !await logsHave(snapshot, slice, 'numDeletes', signal)) {return edit;}
     const deleted = await keysDeletedInLogs(snapshot, slice, signal);
     const absent = new Set(edit.rows.map((row) => batch.keys[row] as string).filter((key) => deleted.has(key)));
@@ -365,10 +369,10 @@ export class TableWriter {
   }
 
   /** Takes rows with a condition out of a group, or changes them. `edit` gets the rows of the merged group. */
-  async editGroup(slice: FileSlice, edit: (batch: StoredBatch) => Edits, probe?: Probe): Promise<void> {
+  async editGroup(slice: FileSlice, edit: (batch: StoredBatch) => Edits, options?: RewriteOptions): Promise<void> {
     checkNotClustering([slice], this.clustering);
     this.checkNotCompacting(slice);
-    await this.rewrite(slice, edit, { probe });
+    await this.rewrite(slice, edit, options);
   }
 
   /** Finds rows of a batch that others wrote since the write began. */

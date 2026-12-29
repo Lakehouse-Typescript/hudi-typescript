@@ -1,6 +1,8 @@
 // Checked by the compiler alone: what rows look like, and what is refused.
 import { createTable, inferSchema, openTable, s } from 'hudi-typescript';
 import type { HudiTable, RowMerge } from 'hudi-typescript';
+import type { RecordBatch, Schema } from 'arrow-typescript';
+import { arrowSchema, scanArrow } from 'hudi-typescript/arrow';
 
 type Same<Left, Right> = [Left, Right] extends [Right, Left] ? { [Key in keyof Left | keyof Right]: 1 } extends { [Key in keyof Left & keyof Right]: 1 } ? true : false : false;
 function is<Expected>() {return <Value>(_value: Value, _same: Same<Value, Expected>): void => {};}
@@ -17,6 +19,14 @@ export async function rows(): Promise<void> {
   is<{ id: string; n: bigint; _hoodie_commit_time: string }>()(some!, true);
   const { columns } = await table.readColumnar({ columns: ['n'] });
   is<ArrayLike<bigint>>()(columns.n, true);
+  is<Schema>()(arrowSchema(table, { columns: ['n', '_hoodie_commit_time'] }), true);
+  for await (const batch of scanArrow(table, { columns: ['fare'], where: ({ n }) => n > 1n })) {
+    is<RecordBatch>()(batch, true);
+  }
+  // @ts-expect-error: the projection belongs to the table schema
+  scanArrow(table, { columns: ['other'] });
+  // @ts-expect-error: the schema and the scan accept the same columns
+  arrowSchema(table, { columns: ['other'] });
 
   // Nullable columns can be left out, and columns take what converts without a loss.
   await table.append([{ id: 'a', n: 1, tags: [], at: new Date(), place: {}, points: [1, 2, 3] }]);

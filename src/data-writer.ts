@@ -10,8 +10,9 @@ import type { FileSlice } from './file-view.js';
 import { recordKeys } from './key-generator.js';
 import type { KeyLookup } from './key-lookup.js';
 import type { KeyDelete, RowPositions } from './log-write.js';
-import { encodeDataBlocks, encodeDeleteBlock, joinBlocks } from './log-write.js';
+import { encodeDataBlocks, encodeDeleteBlock, fitsDeleteOrdering, joinBlocks } from './log-write.js';
 import { columnPath, valueAt } from './ordering.js';
+import type { ColumnPath } from './ordering.js';
 import { constantVector, ParquetFile } from './parquet-read.js';
 import type { ColumnVector, PageRange, RowGroupInfo } from './parquet-read.js';
 import type { ColumnSummary } from './parquet-write.js';
@@ -208,6 +209,11 @@ interface OriginalGroup {
   readonly pages: readonly PageRange[];
 }
 
+function orderingValue(batch: WriteBatch, row: number, path: ColumnPath): unknown {
+  const value = batch.columns[path.slot]?.[row];
+  return path.path.length === 0 ? value : valueAt([value], { ...path, slot: 0 });
+}
+
 /** @internal Writes changes to file groups that are there already. */
 export class GroupWriter {
   /** All columns of a file. */
@@ -395,21 +401,38 @@ export class GroupWriter {
     return new Map([[joinKey(partition, name), contents.length]]);
   }
 
+  private orderingFields(batch: WriteBatch): ColumnPath[] {
+    const rules = this.transaction.config.mergeRules();
+    return rules.mode === 'event-time' ? rules.orderingFields.flatMap((name) => columnPath(batch.fields, name) ?? []) : [];
+  }
+
+  /** A rounded delete could either erase a newer row or leave an older one in place. */
+  canLogDeletes(batch: WriteBatch, rows: readonly number[]): boolean {
+    if (batch.deleted.size === 0) {return true;}
+    const paths = this.orderingFields(batch);
+    if (paths.length === 0) {return true;}
+    for (const row of rows) {
+      if (!batch.deleted.has(row)) {continue;}
+      if (paths.some((path) => !fitsDeleteOrdering(path.type, orderingValue(batch, row, path)))) {return false;}
+    }
+    return true;
+  }
+
   /**
    * Writes changes to a file group into a log file, which readers apply on top of the base file. Rows that the batch marks as deleted
    * become deletes that rows with a higher ordering survive. `removals` always go.
    */
   async append(slice: FileSlice, batch: WriteBatch, { rows, removals, places }: LogChanges): Promise<WrittenFile> {
     const { transaction, metaWidth, stored, format: { stored: struct, storedText } } = this;
-    const { config, instant } = transaction;
+    const { instant } = transaction;
     const { partition, fileId, base, logs } = slice;
     const token = transaction.nextToken();
     const placed = rows.map((row, index) => ({ row, place: places?.rows[index] ?? 0 }));
     const updates = inPlace(placed.filter(({ row }) => !batch.deleted.has(row)), base, places !== undefined);
     const upserts = updates.items.map(({ row }) => row);
-    const paths = config.mergeRules().mode === 'event-time' ? config.orderingFields.flatMap((name) => columnPath(batch.fields, name) ?? []) : [];
+    const paths = this.orderingFields(batch);
     const ordering = (row: number): unknown => {
-      const values = paths.map((path) => valueAt([(batch.columns[path.slot] as ColumnVector)[row]], { ...path, slot: 0 }));
+      const values = paths.map((path) => orderingValue(batch, row, path));
       return values.length > 1 ? values : values[0];
     };
     const { items: deletes, positions: deletedAt } = inPlace<KeyDelete & Placed>([
@@ -427,7 +450,11 @@ export class GroupWriter {
       }
       blocks.push(...encodeDataBlocks('avro', instant, struct, storedText, columns, upserts, updates.positions));
     }
-    if (deletes.length > 0) {blocks.push(encodeDeleteBlock(instant, deletes, paths.map(({ type }) => type), deletedAt));}
+    if (deletes.length > 0) {
+      // Spark compares microsecond timestamps as longs and expects the same type in the delete block.
+      const types = paths.map(({ type }) => type === 'timestamp' ? 'long' : type);
+      blocks.push(encodeDeleteBlock(instant, deletes, types, deletedAt));
+    }
     const contents = joinBlocks(blocks);
     const name = logFileName(fileId, instant, 1, token);
     await transaction.writeFile(partition, name, 'CREATE', contents);

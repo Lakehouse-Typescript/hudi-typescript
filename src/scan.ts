@@ -62,7 +62,7 @@ export async function commitsWithin(timeline: Timeline, { since = '', until }: C
 export function selectColumns(snapshot: Snapshot, names: readonly string[] | undefined): readonly HudiField[] {
   if (names === undefined) {return snapshot.schema.fields;}
   if (!Array.isArray(names) || new Set(names).size !== names.length) {throw invalid('columns must be a list of different names');}
-  return names.map((name: string) => {
+  return Array.from(names, (name: string) => {
     const field = fieldOf(snapshot.stored, name);
     if (!field) {throw invalid(`The table has no column ${JSON.stringify(name)}`);}
     return field;

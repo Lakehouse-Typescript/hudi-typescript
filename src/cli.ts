@@ -19,7 +19,10 @@ inspect prints what a table is made of as JSON. read prints one JSON object per 
 
 Options:
   -h, --help  Show this help
-  --version   Print the version`;
+  --version   Print the version
+
+Example:
+  ${cliName} read ./warehouse/events --limit 20`;
 
 function jsonValue(_key: string, value: unknown): unknown {
   if (typeof value === 'bigint') {return Number.isSafeInteger(Number(value)) ? Number(value) : value.toString();}

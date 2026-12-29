@@ -1,7 +1,9 @@
 import { predicateResult, requireSynchronous } from './callbacks.js';
+import { RowQueue } from './data-writer.js';
 import type { Probe } from './data-writer.js';
 import type { Draft } from './draft.js';
 import { HudiError, invalid } from './errors.js';
+import { groupKey } from './file-view.js';
 import type { FileSlice } from './file-view.js';
 import { indexedGroups } from './index-lookup.js';
 import type { LookupSource } from './index-lookup.js';
@@ -108,7 +110,7 @@ async function write(
   const own: WriteContext = { ...context, given: new Map([...context.given, ...takeSettings(options)]), signal, onProgress };
   return transact(own, startOf, async (transaction) => {
     onProgress?.({ operation: 'write', phase: 'planning', filesProcessed: 0 });
-    const draft = await work({ transaction, writer: await TableWriter.for(transaction, context.merge, onProgress) });
+    const draft = await work({ transaction, writer: await TableWriter.for(transaction, context, onProgress) });
     return draft && extra.size > 0 ? { ...draft, extra } : draft;
   }, canRepeat);
 }
@@ -330,7 +332,7 @@ async function deleteWhere(
     const gone = new Map<number, null>();
     for (let row = 0; row < rows; row++) {if (matches(row)) {gone.set(row, null);}}
     return gone;
-  }, probe);
+  }, { probe });
   const appends = config.type === 'merge-on-read';
   await mapParallel(slices, 4, async (slice) => {
     if (!appends) {
@@ -377,6 +379,87 @@ function changeReader(schema: HudiStruct): (change: unknown) => { readonly slots
   };
 }
 
+interface BucketEdit {
+  readonly slice: FileSlice;
+  /** Visible row number to a row of the update batch, or null for a removal. */
+  readonly changes: Map<number, number | null>;
+  readonly incoming: number[];
+  readonly places: number[];
+  canLog: boolean;
+}
+
+/**
+ * A bucket has one file group. Plan both sides of a partition move before writing either one,
+ * since a bucket can receive rows while others move out in the same update.
+ */
+async function updateBuckets(
+  writer: TableWriter, { slices, test }: Matching, change: (columns: readonly ColumnVector[], row: number) => unknown[],
+  partitionOf: (values: readonly unknown[]) => string,
+): Promise<Draft | undefined> {
+  const { groups, transaction: { config } } = writer;
+  const batch = new WriteBatch(writer.fields);
+  const moved: number[] = [];
+  const plans = new Map<string, BucketEdit>();
+  const plan = (slice: FileSlice): BucketEdit => {
+    const key = groupKey(slice.partition, slice.fileId);
+    let own = plans.get(key);
+    if (!own) {
+      own = { slice, changes: new Map(), incoming: [], places: [], canLog: config.type === 'merge-on-read' && writer.canLogUpdates };
+      plans.set(key, own);
+    }
+    return own;
+  };
+  await mapParallel(slices, 4, async (slice) => {
+    const own = plan(slice);
+    let offset = 0;
+    for await (const { rows, columns, keys, placeOf } of groups.read(slice)) {
+      const matches = test?.(columns);
+      for (let row = 0; row < rows; row++) {
+        if (matches && !matches(row)) {continue;}
+        const values = change(columns, row);
+        const partition = partitionOf(values);
+        const deleted = writer.isDelete(values);
+        const at = deleted ? null : batch.push(values, keys[row] as string, partition);
+        if (at === null || partition !== slice.partition) {
+          own.changes.set(offset + row, null);
+          if (at !== null) {moved.push(at);}
+          own.canLog = false;
+        } else {
+          own.changes.set(offset + row, at);
+          if (placeOf) {own.places.push(placeOf(row));}
+          if (own.canLog && writer.losesTo(values, columns.slice(groups.metaWidth).map((column) => column[row]))) {own.canLog = false;}
+        }
+      }
+      offset += rows;
+    }
+  });
+  const located = await writer.finder.find({ keys: batch.keys, partitions: batch.partitions, rows: moved }, 'buckets');
+  const fresh = new Set(moved);
+  for (const [slice, rows] of located) {
+    const { incoming } = plan(slice);
+    for (const row of rows) {if (fresh.delete(row)) {incoming.push(row);}}
+  }
+  await mapParallel([...plans.values()], 4, async ({ slice, changes, incoming, places, canLog }) => {
+    if (changes.size === 0 && incoming.length === 0) {return;}
+    if (canLog && incoming.length === 0) {
+      const rows = [...changes.values()].filter((row) => row !== null);
+      if (await writer.logRows(slice, batch, { rows, removals: [], places: places.length === rows.length ? { rows: places, removals: [] } : undefined })) {return;}
+    }
+    let offset = 0;
+    await writer.editGroup(slice, ({ rows, columns }) => {
+      const edits = new Map<number, readonly unknown[] | null>();
+      for (let row = 0; row < rows; row++) {
+        const at = changes.get(offset + row);
+        if (at !== undefined) {edits.set(row, at === null ? null : [...columns.slice(0, groups.metaWidth).map((column) => column[row]), ...batch.values(at)]);}
+      }
+      offset += rows;
+      return edits;
+    }, { rest: () => new RowQueue(batch, incoming) });
+  });
+  await writer.fresh.add(batch, fresh);
+  return writer.draft({ clashes: writer.clashes(batch, moved) });
+}
+
 /** @internal */
 export async function update(context: WriteContext, { where: filter, values: input, ...options }: UpdateOptions): Promise<string | undefined> {
   const { signal } = options;
@@ -409,9 +492,13 @@ export async function update(context: WriteContext, { where: filter, values: inp
       return result;
     };
     const partitionOf = (values: readonly unknown[]): string => config.partitionSpec.length === 0 ? '' : generator.partition(values.map((value) => [value]), 0);
+    if (writer.index.kind === 'buckets' && config.partitionFields.some((name) => !fixed || fixed.slots.some((slot) => {
+      const field = fields[slot] as HudiField;
+      return name === field.name || name.startsWith(`${field.name}.`);
+    }))) {return updateBuckets(writer, found, change, partitionOf);}
     /** Appends the changes to the log of a slice, unless a log cannot express them. */
     const logged = async (slice: FileSlice): Promise<boolean> => {
-      const changed: { readonly key: string; readonly values: readonly unknown[]; readonly partition: string; readonly place: number | undefined }[] = [];
+      const changed: { readonly key: string; readonly values: unknown[]; readonly partition: string; readonly place: number | undefined }[] = [];
       for await (const { rows, columns, keys, placeOf } of groups.read(slice, groups.stored, found)) {
         const matches = found.condition ? undefined : test?.(columns);
         for (let row = 0; row < rows; row++) {
@@ -427,6 +514,11 @@ export async function update(context: WriteContext, { where: filter, values: inp
       const places = { rows: [] as number[], removals: [] as number[] };
       const away: number[] = [];
       for (const { key, values, partition, place = 0 } of changed) {
+        if (writer.isDelete(values)) {
+          own.removals.push(key);
+          places.removals.push(place);
+          continue;
+        }
         const isHere = partition === slice.partition;
         const at = batch.push(values, key, partition);
         if (isHere) {own.rows.push(at);} else {own.removals.push(key); away.push(at);}
@@ -447,11 +539,12 @@ export async function update(context: WriteContext, { where: filter, values: inp
           const values = change(columns, row);
           const partition = partitionOf(values);
           const isHere = partition === slice.partition;
+          if (writer.isDelete(values)) {edits.set(row, null); continue;}
           if (!isHere) {moved.push(batch.push(values, keys[row] as string, partition));}
-          edits.set(row, isHere && !writer.isDelete(values) ? [...columns.slice(0, groups.metaWidth).map((column) => column[row]), ...values] : null);
+          edits.set(row, isHere ? [...columns.slice(0, groups.metaWidth).map((column) => column[row]), ...values] : null);
         }
         return edits;
-      }, probe);
+      }, { probe });
     });
     await writer.write(batch, new Map(), moved);
     return writer.draft({ clashes: writer.clashes(batch, moved) });

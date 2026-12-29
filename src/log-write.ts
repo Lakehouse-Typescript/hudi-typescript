@@ -7,7 +7,7 @@ import type { ColumnVector } from './parquet-read.js';
 import { encodePositions } from './roaring-bitmap.js';
 import type { HudiStruct, HudiType } from './schema.js';
 import { concatBytes, encodeUtf8 } from './text.js';
-import { encodeUnscaledMinimal, rescale } from './values.js';
+import { decimalLimit, encodeUnscaledMinimal, rescale } from './values.js';
 
 const formatVersion = 1;
 const contentVersion = 3;
@@ -94,6 +94,22 @@ export interface KeyDelete {
 type WriteValue = (writer: BinaryWriter, value: unknown) => void;
 
 const branch = (index: number, write: WriteValue): WriteValue => (writer, value) => {writer.int(index); write(writer, value);};
+
+const deleteDecimalLimit = decimalLimit(30);
+
+/**
+ * @internal Only use a delete block when readers can compare the original ordering.
+ * Spark and hudi-rs disagree on millisecond timestamp units. Decimals have a fixed scale in the block.
+ */
+export function fitsDeleteOrdering(type: HudiType, value: unknown): boolean {
+  if (value === null || value === undefined) {return true;}
+  if (type === 'timestamp_millis' || type === 'timestamp_ntz_millis') {return false;}
+  if (typeof type === 'object' && type.type === 'decimal') {
+    const encoded = rescale(value as bigint, type.scale, deleteDecimalScale);
+    return encoded > -deleteDecimalLimit && encoded < deleteDecimalLimit && rescale(encoded, deleteDecimalScale, type.scale) === value;
+  }
+  return true;
+}
 
 function orderingWriter(type: HudiType): WriteValue {
   const text = branch(7, (writer, value) => {writer.string(value as string);});

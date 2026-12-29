@@ -6,6 +6,7 @@ short example.
 
 - [Create and open a table](#create-and-open-a-table)
 - [Read rows](#read-rows)
+- [Apache Arrow record batches](#apache-arrow-record-batches)
 - [Write rows](#write-rows)
 - [Keys, ordering, and merging](#keys-ordering-and-merging)
 - [Partitions](#partitions)
@@ -174,6 +175,63 @@ every partition. A table-wide index looks up both keys across the table.
 is the state of the last compaction. `columns` can also name Hudi's own
 columns, such as `_hoodie_commit_time`.
 
+## Apache Arrow record batches
+
+Install `arrow-typescript` alongside `hudi-typescript` for the optional
+`hudi-typescript/arrow` entry. Use `scanArrow()` with a Node.js or browser
+table to read the same snapshot, projections and filters as `scanColumnar()`.
+The scan preserves row order and builds each batch directly from columns.
+
+```ts
+import { openTable } from 'hudi-typescript';
+import { arrowSchema, scanArrow } from 'hudi-typescript/arrow';
+
+const trips = await openTable('./trips');
+const options = {
+  columns: ['id', 'fare', 'ts', '_hoodie_commit_time'],
+  where: 'fare < 10',
+  batchSize: 8192,
+};
+for await (const batch of scanArrow(trips, options)) {
+  console.log(batch.numRows, batch.getChild('ts')?.get(0));
+}
+```
+
+To save a single Arrow IPC stream, pass the schema and scan to
+`writeIPCStream`. The schema is available even for an empty
+result. The pipeline waits for the destination before requesting more data.
+
+```ts
+import { createWriteStream } from 'node:fs';
+import { pipeline } from 'node:stream/promises';
+import { writeIPCStream } from 'arrow-typescript';
+
+const layout = arrowSchema(trips, options);
+const stream = writeIPCStream(layout, scanArrow(trips, options));
+await pipeline(stream, createWriteStream('trips.arrows'));
+```
+
+Use `await trips.asOf(instant)` as the table for a historical snapshot.
+`since` and `until` select a range of commits. A batch has at most
+`batchSize` rows (65,536 by default). Pass `signal` to cancel a scan or
+break out of the loop to close it early. With `columns: []`, each batch
+still carries the number of matching rows.
+
+| Hudi column | Arrow representation |
+| --- | --- |
+| Boolean, int, long, float, double | `bool`, `int32`, `int64`, `float32`, `float64`. Longs read as exact `bigint` values. |
+| String, UUID, enum, Hudi metadata | UTF-8 |
+| Date, time, timestamp | Days since 1970, time of day, or timestamps in the declared unit. Instants use UTC and local timestamps keep their wall time. |
+| Decimal | Unscaled integer with the column's precision and scale |
+| Binary, fixed | Binary, fixed-size binary |
+| Vector | Fixed-size list with float32, float64 or int8 elements |
+| Array, map, struct | List, string-keyed map, struct with the declared child types |
+
+Field nullability follows the Hudi schema. Column comments appear in the
+`hudi.doc` field metadata. Use a row read for variants and blobs, or project
+the other columns into Arrow. Selecting a variant or blob for an Arrow scan
+raises `UNSUPPORTED_FEATURE` with its field path.
+
 ## Write rows
 
 ```ts
@@ -249,6 +307,11 @@ console.log(last?.operation, last?.rowsInserted, last?.extraMetadata['my-stream.
 `recordKey` takes one column or several. `orderingFields` decides which of two
 rows with one key stays, so that a late row with an older `ts` leaves the newer
 one in place.
+
+On merge-on-read tables, ordered deletes use a base file rewrite for
+millisecond timestamps and for decimals outside the `decimal(30, 15)` range
+of Hudi's delete blocks. This keeps the comparison exact across readers.
+The rewritten rows are visible to read-optimized scans immediately.
 
 Hudi's own ways to merge rows go in as settings: `hoodie.record.merge.mode`
 with `COMMIT_TIME_ORDERING` or `EVENT_TIME_ORDERING`, partial updates with
@@ -366,7 +429,8 @@ in tables that are filled by `upsert`. Filters on key columns, and on columns
 with a secondary index, then read only the files that the index names.
 
 A bucket index spreads the rows of each partition over a fixed number of files,
-by a hash of the key:
+by a hash of the key. When an update moves rows between partitions, the
+writer adds them to their destination buckets in the same commit.
 
 ```ts
 const buckets = await createTable('./buckets', schema, {

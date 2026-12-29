@@ -150,17 +150,34 @@ export class RowFinder {
   private async findBuckets({ keys, rows, partitions }: Wanted, among?: FileIds): Promise<Located> {
     const index = new BucketIndex(this.settings);
     const byBucket = new Map<string, FileSlice>();
+    let split = false;
     const folders = new Set<string>();
     for (const slice of await this.slicesOf(rows, partitions, among)) {
       const bucket = BucketIndex.bucketOfGroup(slice.fileId);
       if (bucket === undefined || bucket >= index.buckets) {
         throw invalid(`The file group ${slice.fileId} is not one of ${index.buckets} buckets. Set hoodie.bucket.index.num.buckets to what the table was written with`);
       }
-      byBucket.set(`${slice.partition}\n${bucket}`, slice);
+      const slot = `${slice.partition}\n${bucket}`;
+      split ||= byBucket.has(slot);
+      byBucket.set(slot, slice);
       folders.add(slice.partition);
     }
     const located = new Map<FileSlice, number[]>();
-    for (const row of rows) {
+    let remaining: Iterable<number> = rows;
+    if (split) {
+      // Older partition moves could leave several groups for one bucket. Route existing
+      // keys to their actual groups and use a single group per bucket for new keys.
+      const found = await this.findInFiles({ keys, partitions, rows }, among, false);
+      if (!partitions) {return found;}
+      const missing = new Set(rows);
+      for (const [slice, own] of found) {
+        located.set(slice, [...own]);
+        byBucket.set(`${slice.partition}\n${BucketIndex.bucketOfGroup(slice.fileId)}`, slice);
+        for (const row of own) {missing.delete(row);}
+      }
+      remaining = missing;
+    }
+    for (const row of remaining) {
       const bucket = index.bucketOf(keys[row] as string);
       for (const partition of partitions ? [partitions[row] as string] : folders) {
         const slice = byBucket.get(`${partition}\n${bucket}`);

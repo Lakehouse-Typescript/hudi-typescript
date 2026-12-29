@@ -46,6 +46,10 @@
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
     },
+    "./arrow": {
+      "types": "./dist/arrow.d.ts",
+      "default": "./dist/arrow.js"
+    },
     "./s3": {
       "types": "./dist/s3.d.ts",
       "default": "./dist/s3.js"
@@ -95,6 +99,7 @@
     "@aws-sdk/client-s3": ">=3.700.0",
     "@azure/storage-blob": ">=12.26.0",
     "@google-cloud/storage": ">=7.14.0",
+    "arrow-typescript": ">=0.1.0",
     "lance-typescript": ">=0.3.0"
   },
   "peerDependenciesMeta": {
@@ -107,6 +112,9 @@
     "@google-cloud/storage": {
       "optional": true
     },
+    "arrow-typescript": {
+      "optional": true
+    },
     "lance-typescript": {
       "optional": true
     }
@@ -116,6 +124,7 @@
     "@azure/storage-blob": ">=12.26.0",
     "@google-cloud/storage": ">=7.14.0",
     "@types/node": ">=22.15.0",
+    "arrow-typescript": ">=0.1.0",
     "lance-typescript": ">=0.3.0",
     "oxlint": ">=1.0.0",
     "typescript": ">=5.9.0"
