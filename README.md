@@ -2,7 +2,7 @@
 
 Update Apache Hudi records by key, read an earlier snapshot or follow changes since a commit. Write tables in TypeScript or JavaScript on Node.js, Bun or Deno. You can also read them in browsers, Spark or hudi-rs.
 
-Node.js 22.15+ · [`hudi-typescript` on npm](https://www.npmjs.com/package/hudi-typescript) · [Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/hudi-typescript/blob/main/FEATURES.md) · [Guide](https://github.com/Lakehouse-Typescript/hudi-typescript/blob/main/GUIDE.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE) · [Notice](NOTICE)
+Node.js 22.15+ · [`hudi-typescript` on npm](https://www.npmjs.com/package/hudi-typescript) · [Quick start](#quick-start) · [CLI](#command-line) · [Features](https://github.com/Lakehouse-Typescript/hudi-typescript/blob/main/FEATURES.md) · [Guide](https://github.com/Lakehouse-Typescript/hudi-typescript/blob/main/GUIDE.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE) · [Notice](NOTICE)
 
 ## Quick start
 
@@ -41,6 +41,12 @@ console.log(await second.read({ columns: ['id', 'fare'], where: 'fare < 10' }));
 ```
 
 Run `node example.mjs` to get `[{ id: 'a', fare: 5 }]`. The second upsert changes the Hanoi fare from 4.5 to 5. The Paris fare is 12, so only Hanoi matches `fare < 10`.
+
+## Command line
+
+Use `npx hudi --help` for options and `npx hudi --version` to check the installed version.
+
+After `example.mjs`, run `npx hudi read ./trips --limit 20` to inspect the latest fares before filtering. Compare the two cities with the one row below the cutoff in the TypeScript query.
 
 ## Guides
 
