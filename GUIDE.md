@@ -15,6 +15,9 @@ The installed command is `hudi`. Its aliases are `hudi-ts` and `hudi-typescript`
 those with the same key, then returns a handle to the table as it is after the
 commit. `read()` returns rows, typed by the schema.
 
+Use well-formed Unicode for text columns and map keys. Hudi preserves distinct
+spellings such as `é` and `e\u0301` and validates surrogate pairs before publishing a commit.
+
 ## Filter by an exact value
 
 Continue the [trips example](README.md#quick-start). The same `where` condition works with `read()`, `update()`, and `delete()`.

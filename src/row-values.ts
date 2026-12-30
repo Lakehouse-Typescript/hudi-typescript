@@ -154,13 +154,19 @@ function copyBytes(value: unknown): Uint8Array {
   return new Uint8Array(value as Uint8Array);
 }
 
+// UTF-8 encoding replaces lone surrogate halves with U+FFFD, which can merge distinct keys.
+// In Unicode mode a valid pair is a single code point outside the surrogate range.
+function text(value: unknown): value is string {
+  return typeof value === 'string' && !/[\ud800-\udfff]/u.test(value);
+}
+
 function takeBlob(wrong: (value: unknown) => Error): Take {
   return (value) => {
     if (value instanceof Uint8Array) {return { type: 'INLINE', data: copyBytes(value), reference: null };}
     if (!isRecord(value)) {throw wrong(value);}
     const { data = null, reference = null } = value;
     if (data instanceof Uint8Array && reference === null) {return { type: 'INLINE', data: copyBytes(data), reference: null };}
-    if (data !== null || !isRecord(reference) || typeof reference.path !== 'string') {throw wrong(value);}
+    if (data !== null || !isRecord(reference) || !text(reference.path)) {throw wrong(value);}
     const { path, offset = null, length = null, managed = false } = reference;
     if (offset !== null && typeof offset !== 'bigint' || length !== null && typeof length !== 'bigint') {throw wrong(value);}
     return { type: 'OUT_OF_LINE', data: null, reference: { external_path: path, offset, length, managed: managed === true } };
@@ -198,7 +204,7 @@ function typeWriter(type: HudiType, path: string): Take {
   };
   if (typeof type === 'string') {
     switch (type) {
-      case 'string': return check('text', (value) => typeof value === 'string');
+      case 'string': return check('well-formed Unicode text', text);
       case 'uuid': return check('a UUID', (value) => typeof value === 'string' && uuidPattern.test(value));
       case 'boolean': return check('true or false', (value) => typeof value === 'boolean');
       case 'binary': {
@@ -284,7 +290,7 @@ function typeWriter(type: HudiType, path: string): Take {
         if (!(value instanceof Map) && !isRecord(value)) {throw wrong(value);}
         const result = new Map<string, unknown>();
         for (const [key, own] of entries) {
-          if (typeof key !== 'string') {throw wrong(key);}
+          if (!text(key)) {throw invalid(`Column ${path} takes well-formed Unicode map keys`);}
           result.set(key, item(own));
         }
         return result;
