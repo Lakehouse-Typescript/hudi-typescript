@@ -21,6 +21,11 @@ folder, and `MAVEN_MIRROR` for another source of the bundle.
 
 ## What each script checks
 
+To time `getAll()` and `IN` filters on an in-memory table, run
+`node parity/filter-speed.mjs` after `npm run build`. Add `--type merge-on-read`
+to include log updates. This benchmark checks the returned rows on every run
+and needs no other engines.
+
 | Script | What it does |
 | --- | --- |
 | `node parity/tables.mjs` | Reads each table that Hudi and hudi-rs ship as test data, and compares the rows with those that Spark reads. |

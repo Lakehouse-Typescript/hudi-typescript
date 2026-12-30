@@ -140,6 +140,10 @@ SQL filters take `=`, `<>`, `<`, `<=`, `>`, `>=`, `in`, `between`, `like`,
 `date_sub`, `to_date`, `to_timestamp`, `unix_timestamp`, `from_unixtime`, and
 `date_format`.
 
+In an object filter, `in` and `not-in` treat `null`, `undefined` and empty array
+slots as SQL `NULL`. For example, `{ column: 'fare', op: 'not-in', values: [4, null] }`
+matches no rows. The same rule applies to `update()` and `delete()`.
+
 On a Copy-on-Write table, `await trips.planBaseFiles()` lists the live files
 at `trips.instant`, sorted by table-relative path. Each entry includes the
 partition, file ID, write instant and size in bytes. Use

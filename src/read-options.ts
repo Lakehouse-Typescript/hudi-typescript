@@ -64,7 +64,7 @@ export function captureLiteral(value: unknown): unknown {
   return value;
 }
 
-// A condition is bound repeatedly, first to indexes and then to the files they select.
+// A read may wait for the timeline before preparing its condition.
 function capturePredicate(item: Predicate): Predicate {
   if (item.op === 'not') {return { op: 'not', predicate: capturePredicate(item.predicate) };}
   if ('predicates' in item) {return { op: item.op, predicates: item.predicates.map(capturePredicate) };}
