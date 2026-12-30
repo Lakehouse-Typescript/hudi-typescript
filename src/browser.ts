@@ -46,6 +46,7 @@ export type { ColumnCondition, Predicate, RowFilter } from './predicate.js';
 export type { FunctionName } from './functions.js';
 export type { RowKey } from './row-keys.js';
 export type { RowMerge } from './scan.js';
+export type { ChangeCommit, ChangeCursor, ChangePage, ChangePageOptions } from './change-page.js';
 export type { ChangeOptions, RowChange } from './changes.js';
 export type { HistoryOptions, HudiCommit } from './history.js';
 export type { InstantAction } from './instant.js';

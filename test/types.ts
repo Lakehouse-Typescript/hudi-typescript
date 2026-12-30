@@ -13,6 +13,13 @@ const schema = s.struct({
 
 export async function rows(): Promise<void> {
   const table = await createTable('./t', schema, { recordKey: 'id', orderingFields: ['at'], 'hoodie.parquet.small.file.limit': 0 });
+  const page = await table.changePage({ columns: ['id', 'n'], maxCommits: 2 });
+  for await (const change of page.changes) {
+    if (change.after) {is<{ id: string; n: bigint }>()(change.after, true);}
+  }
+  await table.changePage({ after: page.cursor });
+  // @ts-expect-error: projected fields must exist
+  await table.changePage({ columns: ['absent'] });
   const [row] = await table.read();
   is<{ id: string; n: bigint; fare: string | null; tags: string[]; at: bigint; place: { zip: string | null }; points: Float64Array }>()(row!, true);
   const [some] = await table.read({ columns: ['id', 'n', '_hoodie_commit_time'], where: ({ n }) => n > 1n });

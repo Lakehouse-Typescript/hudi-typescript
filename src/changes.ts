@@ -24,7 +24,7 @@ import { sameValue } from './values.js';
 interface ChangeSource {
   /** The commit that made the change. */
   readonly instant: string;
-  /** When that commit completed. Pass the last one as `since` to continue from there. */
+  /** When that commit completed. Use `changePage` to resume at an exact commit boundary. */
   readonly completionTime: string;
 }
 
@@ -302,6 +302,15 @@ export async function* readChanges(
   const { timeline } = latest;
   const commits = (await commitsWithin(timeline, commitRange({ since, ...(until !== undefined && { until }) }, timeline)))
     .filter(({ time }) => time <= latest.until);
+  yield* readCommitChanges(latest, commits, names, merge, signal, onProgress);
+}
+
+/** @internal Read exactly the selected commits, including when completion times coincide. */
+export async function* readCommitChanges(
+  latest: Snapshot, commits: readonly StoredInstant[], names: readonly string[] | undefined, merge: RowMerge | undefined,
+  signal: AbortSignal | undefined, onProgress: ChangeOptions['onProgress'],
+): AsyncGenerator<RowChange, void, undefined> {
+  const { timeline } = latest;
   signal?.throwIfAborted();
   const last = commits.at(-1)?.time;
   if (last === undefined) {return;}

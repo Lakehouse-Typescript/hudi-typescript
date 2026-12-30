@@ -367,11 +367,13 @@ const before = await now.asOf(commits[1]!.instant);
 console.log((await before.read()).length);
 ```
 
-`since` reads the rows that later commits wrote. Pass the completion time of
-the last commit that you have seen, and add `until` for a range:
+`since` reads the rows that later commits wrote. For a time range, use
+completion times for table versions 8 and 9 and requested instants for
+earlier versions. The range includes `until` and begins just after `since`.
 
 ```ts
-const fresh = await now.read({ since: commits[2]!.completionTime });
+const start = commits[2]!;
+const fresh = await now.read({ since: now.tableVersion >= 8 ? start.completionTime : start.instant });
 ```
 
 `changes()` returns what commits did to each row:
@@ -392,6 +394,33 @@ If several rows with one key change in the same file group, the reader pairs
 the remaining rows in file order. For exact before and after pairs in an
 ambiguous rewrite, enable `changeDataCapture` before writing and select only
 data columns so the reader can use the logged pairs.
+
+### Resume between commits
+
+Use `changePage` for a restartable consumer. Each page covers up to
+`maxCommits` whole commits in requested instant order, including services
+such as compaction. This keeps a partition move together and distinguishes
+commits with the same completion time.
+
+```ts
+const page = await now.changePage({ maxCommits: 10, columns: ['id', 'city'] });
+for await (const change of page.changes) {
+  console.log(change.instant, change.op, change.before, change.after);
+}
+const saved = JSON.stringify(page.cursor);
+const next = await (await now.latest()).changePage({ after: JSON.parse(saved) });
+console.log(next.commits.map(commit => commit.instant));
+```
+
+Save the cursor with the destination writes after the whole page succeeds,
+including a page with zero row changes. `hasMore` describes the table handle
+used for this call. The default page covers up to 100 commits. Use the same
+table and projection for subsequent pages and retain the source files during
+replay. An earlier pending data write pauses progress until it resolves.
+
+For a snapshot bootstrap, get `changePage({ after: 'latest' })` and
+`scan()` from the same handle. Save that cursor with the snapshot rows.
+A fresh handle can then read the changes that followed.
 
 `history()` lists commits, compactions, cleans, and other actions, newest
 first. With `archived: true` it goes on into the archive.

@@ -1,3 +1,5 @@
+import { changePage } from './change-page.js';
+import type { ChangePage, ChangePageOptions } from './change-page.js';
 import { readChanges } from './changes.js';
 import type { ChangeOptions, RowChange } from './changes.js';
 import { HudiError, invalid } from './errors.js';
@@ -239,6 +241,14 @@ export class HudiTableReader<RowType extends object = Row> {
   ): AsyncGenerator<RowChange<SelectedRow<RowType, Columns>>, void, undefined> {
     const { snapshot, merge } = this._state;
     return readChanges(snapshot, options as ChangeOptions, merge) as AsyncGenerator<RowChange<SelectedRow<RowType, Columns>>, void, undefined>;
+  }
+
+  /** Read a page of whole commits. Continue with its cursor after applying all its changes. */
+  changePage<const Columns extends Names<RowType> = Names<RowType>>(
+    options: ChangePageOptions<RowType, Columns> = {},
+  ): Promise<ChangePage<SelectedRow<RowType, Columns>>> {
+    const { snapshot, merge } = this._state;
+    return changePage(snapshot, options as ChangePageOptions, merge) as Promise<ChangePage<SelectedRow<RowType, Columns>>>;
   }
 
   /** @internal */
