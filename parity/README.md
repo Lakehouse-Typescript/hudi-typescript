@@ -26,6 +26,11 @@ To time `getAll()` and `IN` filters on an in-memory table, run
 to include log updates. This benchmark checks the returned rows on every run
 and needs no other engines.
 
+Run `node parity/change-page-speed.mjs` to measure planning 100 pages of 100
+commits on a single open timeline. It checks every returned instant with
+all commits active and with 9,970 in the archive. It excludes storage I/O
+and row decoding.
+
 | Script | What it does |
 | --- | --- |
 | `node parity/tables.mjs` | Reads each table that Hudi and hudi-rs ship as test data, and compares the rows with those that Spark reads. |

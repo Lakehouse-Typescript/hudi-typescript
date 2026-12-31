@@ -6,7 +6,6 @@ import type { HudiField, HudiStruct, HudiType } from './schema.js';
 import { removeFiles } from './storage.js';
 import type { WritableStorage } from './storage.js';
 import { decodeUtf8, encodeUtf8, isRecord } from './text.js';
-import { isCommit } from './timeline.js';
 import type { Timeline } from './timeline.js';
 
 /** The commit metadata entry that holds the schema with column ids. */
@@ -288,13 +287,11 @@ function withFormer(type: HudiType, former: HudiType): HudiType {
 export async function plainHistory(timeline: Timeline, schema: HudiStruct, signal?: AbortSignal): Promise<readonly EvolvedSchema[]> {
   const { config } = timeline;
   const texts: { time: string; text: string }[] = [];
-  for (const commit of [...await timeline.archived(), ...timeline.commits]) {
-    if (!isCommit(commit)) {continue;}
+  for (const commit of await timeline.commitsFrom()) {
     const { extra, operation } = await commitMetadata(timeline, commit, signal);
     const text = extra.get('schema');
     if (text && !keepsSchema.has(operation) && text !== texts.at(-1)?.text) {texts.push({ time: commit.time, text });}
   }
-  texts.sort((left, right) => left.time < right.time ? -1 : 1);
   const history: EvolvedSchema[] = [];
   let known: EvolvedSchema | undefined;
   for (const { time, plain } of [...texts.map(({ time, text }) => ({ time, plain: cachedSchema(text) })), { time: timeline.latestTime, plain: schema }]) {

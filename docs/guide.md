@@ -426,8 +426,11 @@ For a snapshot bootstrap, get `changePage({ after: 'latest' })` and
 `scan()` from the same handle. Save that cursor with the snapshot rows.
 A fresh handle can then read the changes that followed.
 
-`history()` lists commits, compactions, cleans, and other actions, newest
-first. With `archived: true` it goes on into the archive.
+`history()` lists active commits, compactions, cleans, and other actions,
+newest first. Use `history({ archived: true })` for the full history. When
+`hoodie.archive.beyond.savepoint` is enabled, a saved commit can be older
+than some archived commits. History and change pages keep them in requested
+instant order, even after the savepoint is removed.
 
 Cleaning decides how far back a table can be read: by default, the files of the
 last 10 commits stay. Raise `hoodie.clean.commits.retained`, or keep a commit

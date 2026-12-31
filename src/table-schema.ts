@@ -32,7 +32,7 @@ export async function tableSchema(timeline: Timeline, until: string | undefined,
 /** @internal The schema that the last commit with rows wrote its files with, meta columns included. */
 export async function schemaFromFiles(timeline: Timeline, until: string | undefined, signal?: AbortSignal): Promise<HudiStruct | undefined> {
   const { storage } = timeline;
-  for (const commit of timeline.commits.filter(({ time }) => until === undefined || time <= until).reverse()) {
+  for await (const commit of timeline.commitsBack(until)) {
     const { stats } = await commitMetadata(timeline, commit, signal);
     for (const { path, partitionPath, numInserts, numUpdateWrites } of [...stats.values()].flat()) {
       if (numInserts <= 0 && numUpdateWrites <= 0) {continue;}

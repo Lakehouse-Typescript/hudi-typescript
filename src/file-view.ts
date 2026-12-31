@@ -108,7 +108,7 @@ export async function fileGroups(
   timeline: Timeline, files: readonly (BaseFile | LogFile)[], compactions: ReadonlyMap<string, { readonly instant: string }>,
 ): Promise<FileGroup[]> {
   const versionedLogs = timeline.config.version >= 8;
-  if (versionedLogs) {await timeline.loadCompletionTimes(new Set(files.flatMap(({ kind, instant }) => kind === 'log' ? [instant] : [])));}
+  await timeline.loadCompletionTimes(files);
   const groups = new Map<string, { partition: string; fileId: string; slices: Map<string, SliceBuilder>; logs: LogFile[] }>();
   for (const file of files) {
     let group = groups.get(file.fileId);

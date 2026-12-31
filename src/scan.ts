@@ -50,12 +50,10 @@ export function commitRange({ since, until }: Pick<ReadOptions, 'since' | 'until
 
 /** @internal Completed commits within a range, oldest first. Tables before version 8 go by the time a commit began. */
 export async function commitsWithin(timeline: Timeline, { since = '', until }: CommitRange): Promise<StoredInstant[]> {
-  const timeOf = ({ time, completionTime = time }: StoredInstant): string => timeline.config.version >= 8 ? completionTime : time;
-  const archived = since < timeline.start && (timeline.instants[0]?.time ?? '') !== ''
-    ? (await timeline.archived()).filter(({ action }) => action === 'commit' || action === 'deltacommit' || action === 'replacecommit') : [];
-  const active = new Set(timeline.commits.map(({ time }) => time));
-  return [...archived.filter(({ time }) => !active.has(time)), ...timeline.commits]
-    .filter((instant) => timeOf(instant) > since && (until === undefined || timeOf(instant) <= until));
+  const byCompletion = timeline.config.version >= 8;
+  const timeOf = ({ time, completionTime = time }: StoredInstant): string => byCompletion ? completionTime : time;
+  const commits = await timeline.commitsFrom(since, byCompletion ? 'completion' : 'requested');
+  return commits.filter((instant) => timeOf(instant) > since && (until === undefined || timeOf(instant) <= until));
 }
 
 /** @internal Resolves names of columns, meta columns included. */

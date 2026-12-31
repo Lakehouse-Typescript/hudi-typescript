@@ -7,6 +7,7 @@ import type { ReadColumnName } from './read-options.js';
 import type { RowMerge } from './scan.js';
 import type { Row } from './schema-builder.js';
 import type { Snapshot } from './snapshot.js';
+import { afterInstant } from './timeline.js';
 
 export interface ChangeCommit {
   readonly instant: string;
@@ -49,6 +50,17 @@ function anchorOf(after: ChangePageOptions['after'], name: string): ChangeCommit
   return commit;
 }
 
+function resumeAfter(ordered: readonly StoredInstant[], previous: ChangeCommit | null, stop: number, version: number): number {
+  if (!previous) {return 0;}
+  const start = afterInstant(ordered, previous.instant);
+  const anchor = ordered[start - 1];
+  if (start > stop || previous.instant !== anchor?.time || previous.action !== completedAction(anchor.action) ||
+    (version >= 8 && previous.completionTime !== (anchor.completionTime ?? anchor.time))) {
+    throw new HudiError('SNAPSHOT_UNAVAILABLE', 'The saved change cursor is outside this timeline');
+  }
+  return start;
+}
+
 /** @internal Plan from the timeline, keeping commit metadata and data files lazy. */
 export async function changePage(snapshot: Snapshot, options: ChangePageOptions, merge: RowMerge | undefined): Promise<ChangePage> {
   const { after, maxCommits = 100, signal, columns, onProgress } = options;
@@ -63,37 +75,20 @@ export async function changePage(snapshot: Snapshot, options: ChangePageOptions,
     completedAtMs: parseInstantTime(completionTime, config.zone)?.getTime() ?? null,
   });
   // Requested times order the commits. Completion times may tie or arrive out of order.
-  // Keep only the oldest page after the anchor, even on a long archived timeline.
-  const buffer: StoredInstant[] = [];
-  let count = 0, found = previous === null;
-  let end: ChangeCommit | null = null;
-  for await (const item of timeline.commitsBack(snapshot.until)) {
-    signal?.throwIfAborted();
-    if (after === 'latest') {
-      end = describe(item);
-      break;
-    }
-    if (previous && item.time <= previous.instant) {
-      const commit = describe(item);
-      found = previous.instant === commit.instant && previous.action === commit.action &&
-        (config.version < 8 || previous.completionTime === commit.completionTime);
-      if (found) {end = commit;}
-      break;
-    }
-    buffer[count++ % maxCommits] = item;
-  }
+  const ordered = await timeline.commitsFrom(after === 'latest' ? snapshot.until : previous?.instant);
   signal?.throwIfAborted();
-  if (!found) {throw new HudiError('SNAPSHOT_UNAVAILABLE', 'The saved change cursor is outside this timeline');}
-  const selected = buffer.map((_, i) => buffer[(count - i - 1) % buffer.length] as StoredInstant);
+  const stop = afterInstant(ordered, snapshot.until);
+  const start = after === 'latest' ? stop : resumeAfter(ordered, previous, stop, config.version);
+  const end = Math.min(start + maxCommits, stop);
+  const selected = ordered.slice(start, end);
   const commits = selected.map(describe);
-  const commit = commits.at(-1) ?? end;
+  const commit = commits.at(-1) ?? (end ? describe(ordered[end - 1] as StoredInstant) : null);
   // A late data write before our position would be invisible to the next page.
-  if (commit && timeline.writes.some((item) => item.state !== 'completed' && item.time <= commit.instant &&
-    (item.action === 'commit' || item.action === 'deltacommit' || item.action === 'replacecommit'))) {
+  if (commit && timeline.firstPendingWrite !== undefined && timeline.firstPendingWrite <= commit.instant) {
     throw new HudiError('SNAPSHOT_UNAVAILABLE', 'An earlier write is pending. Refresh the table and retry after it finishes');
   }
   return {
-    cursor: { table: config.name, commit }, hasMore: count > selected.length, commits,
+    cursor: { table: config.name, commit }, hasMore: end < stop, commits,
     changes: readCommitChanges(snapshot, selected, names, merge, signal, onProgress),
   };
 }

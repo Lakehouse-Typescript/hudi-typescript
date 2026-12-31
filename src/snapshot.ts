@@ -96,7 +96,7 @@ export class Snapshot {
   /** The same table at an earlier instant, with the schema that it had then. */
   async before(until: string, signal?: AbortSignal): Promise<Snapshot> {
     const { storage, timeline, metadata } = this;
-    if (!timeline.commits.some(({ time }) => time <= until) && (until >= timeline.start || (await timeline.archived()).length === 0)) {
+    if ((await timeline.commitsBack(until).next()).done) {
       throw new HudiError('SNAPSHOT_UNAVAILABLE', `The table's first commit is after ${until}`);
     }
     const [schema, versions] = await Promise.all([tableSchema(timeline, until, signal), SchemaVersions.load(timeline, until, signal)]);
@@ -121,7 +121,7 @@ export class Snapshot {
 
   /** The last commit that the snapshot includes. Undefined for a table without commits. */
   get instant(): string | undefined {
-    return this.timeline.commits.filter(({ time }) => time <= this.until).at(-1)?.time;
+    return this.timeline.commitAt(this.until)?.time;
   }
 
   partitions(signal?: AbortSignal): Promise<readonly string[]> {
@@ -224,8 +224,7 @@ export class Snapshot {
   private async cleanedFiles(signal?: AbortSignal): Promise<(BaseFile | LogFile)[]> {
     const { timeline, until } = this;
     if (until === END_OF_TIME) {return [];}
-    const cleans = timeline.of('clean', 'completed').filter(({ time }) => time > until);
-    if (until < timeline.start) {cleans.push(...(await timeline.archived()).filter(({ action, time }) => action === 'clean' && time > until));}
+    const cleans = await timeline.cleansAfter(until);
     const details = await mapParallel(cleans, 16, (instant) => instantDetails(timeline, instant, signal));
     return details.flatMap(removedFiles).filter(({ instant }) => instant <= until);
   }

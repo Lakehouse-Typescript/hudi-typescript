@@ -40,7 +40,9 @@ export interface IndexSource {
 /** @internal The files of completed commits, by partition. */
 export async function completedFiles({ now }: Pick<IndexSource, 'now'>, signal?: AbortSignal): Promise<Map<string, DataFile[]>> {
   const files = new Map<string, DataFile[]>();
-  for (const file of await now.files(signal)) {
+  const listed = await now.files(signal);
+  await now.timeline.loadCompletionTimes(listed);
+  for (const file of listed) {
     if (!now.timeline.isCompleted(file.instant)) {continue;}
     const own = files.get(file.partition);
     if (own) {own.push(file);} else {files.set(file.partition, [file]);}

@@ -55,9 +55,7 @@ async function describe(timeline: Timeline, instant: StoredInstant, signal?: Abo
 
 /** @internal Completed actions, newest first. */
 export async function readHistory(timeline: Timeline, until: string, { limit, archived = false, signal }: HistoryOptions = {}): Promise<HudiCommit[]> {
-  const active = timeline.instants.filter(({ state }) => state === 'completed');
-  const known = new Set(active.map(({ time, action }) => `${time} ${action}`));
-  const older = archived ? (await timeline.archived()).filter(({ time, action }) => !known.has(`${time} ${action}`)) : [];
-  const instants = [...older, ...active].filter(({ time }) => time <= until).reverse().slice(0, limit);
+  const completed = archived ? await timeline.allCompleted() : timeline.instants.filter(({ state }) => state === 'completed');
+  const instants = completed.filter(({ time }) => time <= until).reverse().slice(0, limit);
   return mapParallel(instants, 16, (instant) => describe(timeline, instant, signal));
 }
