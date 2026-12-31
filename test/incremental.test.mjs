@@ -9,6 +9,17 @@ const create = (options) => createTable(new MemoryStorage(), schema, { recordKey
 const row = (id, n, ts = 1n) => ({ id, n, ts });
 const sorted = (rows) => rows.map(({ id, n }) => `${id} ${n}`).sort();
 
+it('keeps the original metadata when a custom merge declines a logged delete', async () => {
+  const merge = (older, newer) => newer ?? row(older.id, older.n, older.ts);
+  const table = await createTable(new MemoryStorage(), schema, { type: 'merge-on-read', recordKey: 'id', merge });
+  const first = await table.upsert([row('a', 1)]);
+  const [{ completionTime: since }] = await first.history();
+  const next = await first.upsert([row('a', 2)], { deleteWhen: () => true });
+  const columns = ['n', '_hoodie_commit_time', '_hoodie_commit_seqno', '_hoodie_file_name', '_hoodie_partition_path'];
+  assert.deepEqual(await next.get('a', { columns }), await first.get('a', { columns }));
+  assert.deepEqual(await Array.fromAsync(next.changes({ since })), []);
+});
+
 for (const type of ['copy-on-write', 'merge-on-read']) {
   describe(`incremental reads of a ${type} table`, () => {
     it('stops buffered rows, columnar batches and changes as soon as the reader aborts', async () => {
@@ -85,14 +96,34 @@ for (const type of ['copy-on-write', 'merge-on-read']) {
       assert.deepEqual(await third.read({ since: start.completionTime, columns: ['id', 'n'] }), [{ id: 'c', n: 2 }]);
     });
 
-    it('includes values from before the range in a custom merge', async () => {
-      const merge = (older, newer) => older && newer ? { ...newer, n: older.n + newer.n } : newer;
+    it('keeps the key and commit when a custom merge returns only data columns', async () => {
+      const merge = (older, newer) => older && newer ? row(newer.id, older.n + newer.n, newer.ts) : newer;
       const table = await createTable(new MemoryStorage(), schema, { type, recordKey: 'id', merge });
       const first = await table.upsert([row('a', 1)]);
       const second = await first.upsert([row('a', 2)]);
       const [start] = await second.history();
       const third = await second.upsert([row('a', 4)]);
       assert.deepEqual(await third.read({ since: start.completionTime }), [row('a', 7)]);
+      assert.deepEqual(await third.get('a'), row('a', 7));
+      const changes = await Array.fromAsync(third.changes({ since: start.completionTime }), ({ op, before, after }) => [op, before, after]);
+      assert.deepEqual(changes, [['update', row('a', 3), row('a', 7)]]);
+      const columns = ['n', '_hoodie_commit_seqno', '_hoodie_record_key', '_hoodie_commit_time'];
+      const [merged] = await third.read({ columns });
+      assert.equal(merged._hoodie_record_key, 'a');
+      assert.equal(merged._hoodie_commit_time, third.instant);
+      assert.ok(merged._hoodie_commit_seqno.startsWith(third.instant + '_'));
+      const latest = type === 'merge-on-read' ? await third.compact() : third;
+      assert.deepEqual(await latest.get('a', { columns }), merged);
+      assert.deepEqual(await (await latest.delete({ keys: ['a'] })).read(), []);
+    });
+
+    it('uses the new commit even when a custom merge copies the old row', async () => {
+      const merge = (older, newer) => older && newer ? { ...older, n: older.n + newer.n } : newer;
+      const table = await createTable(new MemoryStorage(), schema, { type, recordKey: 'id', merge });
+      const first = await table.upsert([row('a', 1)]);
+      const next = await first.upsert([row('a', 2)]);
+      const columns = ['_hoodie_commit_time', 'n'];
+      assert.deepEqual(await next.read({ columns }), [{ _hoodie_commit_time: next.instant, n: 3 }]);
     });
 
     it('starts at commits that are in the archive', async () => {

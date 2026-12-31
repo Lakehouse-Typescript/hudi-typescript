@@ -328,8 +328,10 @@ with `COMMIT_TIME_ORDERING` or `EVENT_TIME_ORDERING`, partial updates with
 `hoodie.compaction.payload.class`.
 
 A merge function of your own gets the older and the newer row, where
-`undefined` stands for a delete. Every reader of the table passes the same
-function:
+`undefined` stands for a delete. You can return just the data columns. Hudi
+keeps the newer row's meta columns, including its record key and commit time.
+If the function keeps a row after a logged delete, Hudi uses the older row's
+meta columns. Pass the same function to every reader of the table.
 
 ```ts
 const totals = await createTable('./totals', s.struct({ id: s.string(), clicks: s.long() }), {

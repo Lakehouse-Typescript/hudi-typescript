@@ -12,7 +12,7 @@ import type { ReadOptions } from './read-options.js';
 import { rowBuilder, rowReader } from './row-values.js';
 import { wantedKeys } from './row-keys.js';
 import type { Row } from './schema-builder.js';
-import { fieldOf } from './schema.js';
+import { fieldOf, isMetaField } from './schema.js';
 import type { HudiField } from './schema.js';
 import type { Settings } from './settings.js';
 import { SliceReader, selectRows } from './slice-reader.js';
@@ -83,7 +83,7 @@ function withColumns(columns: readonly HudiField[], names: Iterable<string>, sna
 
 /**
  * Merges two rows with the same key, for tables with `hoodie.record.merge.mode=CUSTOM`. Undefined stands for a delete, both
- * as an argument and as the result.
+ * as an argument and as the result. Hudi supplies the meta columns on the merged row.
  */
 export type RowMerge<RowType extends object = Row> = (
   older: Readonly<RowType> | undefined, newer: Readonly<RowType> | undefined,
@@ -94,11 +94,17 @@ export function customMerge(merge: RowMerge): (columns: readonly HudiField[]) =>
   return (columns) => {
     const build = rowBuilder(columns, { copy: true });
     const read = rowReader(columns);
+    const metaSlots = columns.flatMap(({ name }, slot) => isMetaField(name) ? [slot] : []);
     const toRow = (values: unknown[] | undefined): Row | undefined => values && build(values.map((value) => [value]), 0);
     return (older, newer) => {
       const result = merge(toRow(older), toRow(newer));
       requireSynchronous(result, 'merge');
-      return result === undefined ? undefined : read(result);
+      if (result === undefined) {return undefined;}
+      const values = read(result);
+      // A merge can build a fresh row or copy stale metadata. A delete has no newer row to copy from.
+      const source = newer ?? older;
+      if (source) {for (const slot of metaSlots) {values[slot] = source[slot];}}
+      return values;
     };
   };
 }
