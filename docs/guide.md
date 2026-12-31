@@ -284,6 +284,11 @@ Use synchronous callbacks for row operations. Return `true` or `false` from
 columns to change. Filters and updates each receive a fresh copy of the row,
 so an update applies only the fields you return.
 
+If a merge-on-read update or delete needs to rewrite a file instead of
+appending to its log, the writer reuses the `where` and `values` results it
+already computed. A commit conflict can still retry the write and run the
+callbacks again on the latest rows.
+
 You can reuse a byte buffer in a row stream. The writer copies binary,
 fixed-width and inline blob values before asking for the next row.
 `update()` and `delete()` capture object filters and update values when you
