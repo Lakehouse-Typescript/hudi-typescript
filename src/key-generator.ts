@@ -262,6 +262,7 @@ function compileKey(columns: readonly HudiField[], names: readonly string[], nam
 
 const PARTITION_COLUMNS = 'hoodie.datasource.write.partitionpath.field';
 const LOGICAL_TIMES = 'hoodie.datasource.write.keygenerator.consistent.logical.timestamp.enabled';
+const negativeZero = Symbol('-0');
 
 /** @internal A map key for a partition and a record key. Both can contain the same separators. */
 export function partitionKey(partition: string, key: string): string {
@@ -312,12 +313,14 @@ export function keyGenerator(config: TableConfig, columns: readonly HudiField[],
   if (!only) {return { key, partition: () => '' };}
   // Batches repeat few partition values many times.
   const textOf = ({ cache, text }: (typeof parts)[number], value: unknown): string => {
-    let found = cache.get(value);
+    // Map treats both zeros as the same key, but their floating-point folders are 0.0 and -0.0.
+    const cacheKey = Object.is(value, -0) ? negativeZero : value;
+    let found = cache.get(cacheKey);
     if (found === undefined) {
       found = text(value);
       if (parts.length === 1) {checkPartitionPath(found);}
       if (cache.size >= 10_000 || value instanceof Uint8Array) {cache.clear();}
-      cache.set(value, found);
+      cache.set(cacheKey, found);
     }
     return found;
   };

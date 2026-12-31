@@ -182,6 +182,21 @@ for (const type of ['copy-on-write', 'merge-on-read']) {
       assert.deepEqual(await contents(await table.delete({ keys })), ['a x 1', 'd y 4']);
     });
 
+    for (const kind of ['float', 'double']) {
+      test(`batched writes and key lookups distinguish signed zero in ${kind} partitions`, async () => {
+        const fields = s.struct({ id: s.string(), p: s[kind](), n: s.integer() });
+        const table = await create({ type, recordKey: 'id', partitionBy: 'p' }, fields);
+        const pair = [{ id: 'a', p: 0, n: 1 }, { id: 'a', p: -0, n: 2 }];
+        const inserted = await table.upsert(pair);
+        const reopened = await openTable(storages.get(table.location));
+        assert.deepEqual(await reopened.getAll(pair.toReversed()), pair.toReversed());
+        assert.deepEqual(await reopened.get(pair[1]), pair[1]);
+        const updated = await inserted.upsert([{ ...pair[1], n: 3 }, { ...pair[0], n: 4 }]);
+        assert.deepEqual(await updated.getAll(pair), [{ ...pair[0], n: 4 }, { ...pair[1], n: 3 }]);
+        assert.deepEqual(await (await updated.delete({ keys: pair })).read(), []);
+      });
+    }
+
     test('newlines in a partition and a key do not join distinct rows', async () => {
       const table = await create({ type, recordKey: 'id', partitionBy: 'city', 'hoodie.datasource.write.partitionpath.urlencode': false });
       const pair = [row('b\nc', 'a', 1), row('c', 'a\nb', 2)];
