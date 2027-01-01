@@ -245,6 +245,8 @@ export class RowFinder {
   }
 
   private async findInFiles({ keys, partitions, rows }: Wanted, among: FileIds | undefined, onlyLive: boolean): Promise<Located> {
+    const all = await this.slicesOf(rows, partitions, among);
+    if (all.length === 0) {return new Map();}
     const maps = new Map<string, KeyMap>();
     for (const row of rows) {
       const scope = partitions ? partitions[row] as string : '';
@@ -254,7 +256,6 @@ export class RowFinder {
       const known = map.get(key);
       if (known === undefined) {map.set(key, row);} else if (typeof known === 'number') {map.set(key, [known, row]);} else {known.push(row);}
     }
-    const all = await this.slicesOf(rows, partitions, among);
     if (!this.settings.get('hoodie.index.type') && BucketIndex.made(all)) {
       throw invalid('The names of the file groups are those of a bucket index. Set hoodie.index.type=BUCKET and hoodie.bucket.index.num.buckets to what the table was written with');
     }
@@ -308,36 +309,41 @@ export class RowFinder {
 
   /** A row that was deleted in one file group and written to another later is only in the later one. */
   private async settle(located: ReadonlyMap<FileSlice, number[]>, keys: readonly string[], onlyLive: boolean): Promise<Located> {
-    const seen = new Set<number>();
-    const repeated = new Set<number>();
-    for (const rows of located.values()) {for (const row of rows) {if (onlyLive || seen.has(row)) {repeated.add(row);} else {seen.add(row);}}}
-    if (repeated.size === 0) {return located;}
+    if (!onlyLive && located.size < 2) {return located;}
+    // Row numbers index the input keys. Only repeated matches need a second pass.
+    const seen = new Uint8Array(keys.length);
+    let needsCheck = false;
+    for (const rows of located.values()) {
+      for (const row of rows) {
+        if (onlyLive || seen[row]) {seen[row] = 2; needsCheck = true;} else {seen[row] = 1;}
+      }
+    }
+    if (!needsCheck) {return located;}
     const { snapshot, merge, signal } = this;
     const present = new Map<FileSlice, Set<number>>();
-    const isPresent = new Set<number>();
+    const isPresent = new Uint8Array(keys.length);
     for (const [slice, rows] of located) {
-      const doubtful = rows.filter((row) => repeated.has(row));
+      const doubtful = rows.filter((row) => seen[row] === 2);
       if (doubtful.length === 0) {continue;}
-      let found = new Set(doubtful);
+      const found = new Set<number>();
       if (slice.logs.length > 0) {
         const wanted = new Map<string, number[]>();
         for (const row of doubtful) {put(wanted, keys[row] as string, row);}
-        found = new Set();
         for await (const own of sliceKeys(snapshot, slice, merge, signal)) {
           for (let index = 0; index < own.length; index++) {for (const row of wanted.get(own[index] as string) ?? []) {found.add(row);}}
         }
-      }
+      } else {for (const row of doubtful) {found.add(row);}}
       present.set(slice, found);
-      for (const row of found) {isPresent.add(row);}
+      for (const row of found) {isPresent[row] = 1;}
     }
     const result = new Map<FileSlice, number[]>();
-    const placed = new Set<number>();
+    const placed = new Uint8Array(keys.length);
     for (const [slice, rows] of located) {
       const own = rows.filter((row) => {
-        if (!repeated.has(row)) {return true;}
+        if (seen[row] !== 2) {return true;}
         // Without a row anywhere, one place is as good as another.
-        const isHere = isPresent.has(row) ? present.get(slice)?.has(row) === true : !onlyLive && !placed.has(row);
-        if (isHere) {placed.add(row);}
+        const isHere = isPresent[row] ? present.get(slice)?.has(row) === true : !onlyLive && !placed[row];
+        if (isHere) {placed[row] = 1;}
         return isHere;
       });
       if (own.length > 0) {result.set(slice, own);}

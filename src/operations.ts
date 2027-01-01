@@ -183,12 +183,22 @@ async function insertNew<RowType extends object>(
   const { index, finder } = writer;
   if (fails && dropped > 0) {throw new HudiError('INVALID_OPERATION', `${dropped} of the rows have the same key as others of them`);}
   const wanted = { keys: batch.keys, partitions: index.scope === 'table' ? undefined : batch.partitions, rows };
-  const found = new Set([...(await finder.find(wanted, index.kind === 'records' ? 'records' : 'files', { onlyLive: true })).values()].flat());
-  const [first] = found;
-  if (fails && first !== undefined) {
-    throw new HudiError('INVALID_OPERATION', `The table has rows with the keys of ${found.size} of the new ones already, such as ${JSON.stringify(batch.keys[first])}`);
+  const matches = await finder.find(wanted, index.kind === 'records' ? 'records' : 'files', { onlyLive: true });
+  const found = new Uint8Array(batch.rows);
+  let first: number | undefined;
+  let count = 0;
+  for (const own of matches.values()) {
+    for (const row of own) {
+      if (found[row]) {continue;}
+      found[row] = 1;
+      first ??= row;
+      count++;
+    }
   }
-  const inserts = rows.filter((row) => !found.has(row) && !batch.deleted.has(row));
+  if (fails && first !== undefined) {
+    throw new HudiError('INVALID_OPERATION', `The table has rows with the keys of ${count} of the new ones already, such as ${JSON.stringify(batch.keys[first])}`);
+  }
+  const inserts = rows.filter((row) => !found[row] && !batch.deleted.has(row));
   if (index.kind === 'buckets') {
     const located = await finder.find({ ...wanted, rows: inserts }, 'buckets');
     return writeLocated(writer, batch, inserts, located);
@@ -219,14 +229,15 @@ async function upsertRows<RowType extends object>(writer: TableWriter, held: Hel
 async function writeLocated(writer: TableWriter, batch: WriteBatch, rows: readonly number[], located: Located): Promise<Draft | undefined> {
   const { index } = writer;
   const edits = new Map<FileSlice, GroupEdit>();
-  const placed = new Set<number>();
+  // Only original batch indices are marked, even when moveRows appends new rows.
+  const placed = new Uint8Array(batch.rows);
   const away = new Map<FileSlice, number[]>();
   for (const [slice, own] of located) {
     for (const row of own) {
       const isHome = !index.moves || batch.deleted.has(row) || slice.partition === batch.partitions[row];
       if (isHome) {
         edit(edits, slice).rows.push(row);
-        placed.add(row);
+        placed[row] = 1;
         continue;
       }
       const others = away.get(slice);
@@ -234,7 +245,8 @@ async function writeLocated(writer: TableWriter, batch: WriteBatch, rows: readon
     }
   }
   const moved = away.size > 0 ? await writer.moveRows(batch, away, placed, (slice) => edit(edits, slice)) : [];
-  const inserts = [...rows.filter((row) => !placed.has(row) && !batch.deleted.has(row)), ...moved];
+  const inserts = rows.filter((row) => !placed[row] && !batch.deleted.has(row));
+  for (const row of moved) {inserts.push(row);}
   await writer.write(batch, edits, inserts);
   return writer.draft({ clashes: writer.clashes(batch, inserts) });
 }

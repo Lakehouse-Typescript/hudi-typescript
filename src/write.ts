@@ -332,7 +332,7 @@ export class TableWriter {
    * Takes rows of the batch out of the groups of other partitions, by the merge rules. Rows that are done get into `placed`. Returns those
    * to add in their new partition.
    */
-  async moveRows(batch: WriteBatch, away: ReadonlyMap<FileSlice, readonly number[]>, placed: Set<number>, editOf: (slice: FileSlice) => GroupEdit): Promise<number[]> {
+  async moveRows(batch: WriteBatch, away: ReadonlyMap<FileSlice, readonly number[]>, placed: Uint8Array, editOf: (slice: FileSlice) => GroupEdit): Promise<number[]> {
     const { groups, storedMerger } = this;
     const lost = new Set<number>();
     const moved: number[] = [];
@@ -343,11 +343,11 @@ export class TableWriter {
           const key = keys[at] as string;
           const row = wanted.get(key);
           if (row === undefined || lost.has(row)) {continue;}
-          if (placed.has(row)) {editOf(slice).removals.add(key); continue;}
+          if (placed[row]) {editOf(slice).removals.add(key); continue;}
           const partition = batch.partitions[row] as string;
           const older = columns.map((column) => column[at]);
           const result = storedMerger.apply(older, this.change(batch, row, partition));
-          placed.add(row);
+          placed[row] = 1;
           // The row that is there wins, and stays where it is.
           if (result === older) {lost.add(row); continue;}
           editOf(slice).removals.add(key);

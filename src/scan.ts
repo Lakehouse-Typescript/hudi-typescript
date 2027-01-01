@@ -199,28 +199,40 @@ function sortSlices(slices: FileSlice[]): FileSlice[] {
 
 const aheadFiles = 16;
 const aheadBytes = 64 << 20;
+// Merging a log materializes changes by key before the first batch can be yielded.
+// Reserve more of the read-ahead budget for those rows than for streamed base files.
+const logWeight = 4;
 
 /** Runs generators so that the next ones already work on their first item. Items come in the order of the sources. */
 async function* inOrder<Source, Item>(
   sources: readonly Source[], sizeOf: (source: Source) => number, open: (source: Source) => AsyncGenerator<Item, void, undefined>,
   done: () => void,
 ): AsyncGenerator<Item, void, undefined> {
-  const running: { readonly items: AsyncGenerator<Item, void, undefined>; first: Promise<IteratorResult<Item, void>>; readonly size: number }[] = [];
+  const running: { readonly items: AsyncGenerator<Item, void, undefined>; first: Promise<IteratorResult<Item, void>> | undefined; readonly size: number }[] = [];
   let next = 0;
   let bytes = 0;
   try {
     while (next < sources.length || running.length > 0) {
       while (next < sources.length && (running.length === 0 || running.length < aheadFiles && bytes < aheadBytes)) {
-        const source = sources[next++] as Source;
+        const source = sources[next] as Source;
+        const size = sizeOf(source);
+        // Always admit the first file so a single oversized slice can make progress.
+        if (running.length > 0 && bytes + size > aheadBytes) {break;}
+        next++;
         const items = open(source);
         const first = items.next();
         // It is awaited in its turn, which may never come.
         first.catch(() => {});
-        running.push({ items, first, size: sizeOf(source) });
-        bytes += sizeOf(source);
+        running.push({ items, first, size });
+        bytes += size;
       }
       const current = running[0] as typeof running[number];
-      for (let result = await current.first; !result.done; result = await current.items.next()) {yield result.value;}
+      let result = await current.first;
+      current.first = undefined;
+      while (result && !result.done) {
+        yield result.value;
+        result = await current.items.next();
+      }
       running.shift();
       bytes -= current.size;
       done();
@@ -230,7 +242,7 @@ async function* inOrder<Source, Item>(
   }
 }
 
-const sliceBytes = ({ base, logs }: FileSlice): number => logs.reduce((sum, { size }) => sum + size, base?.size ?? 0);
+const sliceBytes = ({ base, logs }: FileSlice): number => logs.reduce((sum, { size }) => sum + logWeight * size, base?.size ?? 0);
 
 /** @internal The result of a scan, with the columns of the result in front. */
 export async function* scanBatches({ slices, reader, test, limit, options: { signal, onProgress } }: Scan): AsyncGenerator<Batch, void, undefined> {
