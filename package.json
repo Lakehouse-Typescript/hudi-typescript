@@ -85,6 +85,7 @@
     "hudi-typescript": "dist/cli.js"
   },
   "scripts": {
+    "cli": "node dist/cli.js",
     "clean": "node scripts/clean-dist.mjs",
     "build": "tsc",
     "prepack": "npm run clean && npm run build",

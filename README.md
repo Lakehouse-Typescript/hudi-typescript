@@ -6,7 +6,7 @@ Node.js 22.15+ · [`hudi-typescript` on npm](https://www.npmjs.com/package/hudi-
 
 ## Quick start
 
-Install the package in a fresh directory.
+Update a trip fare and query the latest prices. Install the package in a fresh directory so the example can create its own `trips` table.
 
 ```sh
 npm install hudi-typescript
@@ -44,13 +44,24 @@ Run `node example.mjs` to get `[{ id: 'a', fare: 5 }]`. The second upsert change
 
 ## Command line
 
-Use `npx hudi --help` for options and `npx hudi --version` to check the installed version.
+Run `npx hudi --help` to see available options. Run `npx hudi --version` to check the installed version.
 
 After `example.mjs`, run `npx hudi read ./trips --limit 20` to inspect the latest fares before filtering. Compare the two cities with the one row below the cutoff in the TypeScript query.
 
 ## Install from source
 
-From the repository root, install this checkout in a temporary project. The last command prints the version of the installed `hudi` CLI.
+### Run the local CLI
+
+After `npm install` and `npm run build` in the repository root, use these commands to see the options and version for `hudi`.
+
+```sh
+npm run --silent cli -- --help
+npm run --silent cli -- --version
+```
+
+### Test the npm archive
+
+Pack the checkout and install the archive in a temporary project. The final command prints the version of `hudi` from that project.
 
 ```sh
 npm install

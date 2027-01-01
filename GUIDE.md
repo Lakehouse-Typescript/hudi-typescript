@@ -1,6 +1,6 @@
 # Hudi filters, snapshots and table workflows
 
-[Project overview and quick start](README.md)
+[Project overview](README.md) · [Quick start](README.md#quick-start) · [CLI](README.md#command-line) · [Features](FEATURES.md)
 
 - [Filter by an exact value](#filter-by-an-exact-value)
 - [Choose a composite record key](#choose-a-composite-record-key)

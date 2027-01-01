@@ -19,7 +19,7 @@ inspect prints what a table is made of as JSON. read prints one JSON object per 
 
 Options:
   -h, --help  Show this help
-  --version   Print the version
+  --version   Print the installed version
 
 Example:
   ${cliName} read ./warehouse/events --limit 20`;
