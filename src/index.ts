@@ -1,8 +1,10 @@
 export { createTable, HudiTable, openTable } from './table.js';
 export { inferSchema, s } from './schema-builder.js';
-export type { HudiBlob, HudiRow, HudiWriteRow, Row, SchemaNode, TypedSchema, VariantValue } from './schema-builder.js';
 export type {
-  HudiArray, HudiDecimal, HudiEnum, HudiField, HudiFixed, HudiMap, HudiPrimitive, HudiStruct, HudiType, HudiVector,
+  BuilderRow, Builders, BuilderWriteRow, HudiBlob, HudiRow, HudiWriteRow, Row, SchemaNode, StructBuilder, TypedSchema, VariantValue,
+} from './schema-builder.js';
+export type {
+  HudiArray, HudiDecimal, HudiEnum, HudiField, HudiFixed, HudiMap, HudiNested, HudiPrimitive, HudiStruct, HudiType, HudiVector,
 } from './schema.js';
 export type { CreateTableOptions } from './create-table.js';
 export type { OpenOptions } from './open.js';
@@ -24,6 +26,7 @@ export type { RowSource } from './write-batch.js';
 export type { AddColumnsOptions, ColumnChange, ColumnOptions, NewColumns } from './column-changes.js';
 export type { ColumnPosition } from './schema-evolution.js';
 export type { CompactOptions } from './compaction.js';
+export type { RowLayout } from './row-order.js';
 export type { ClusterOptions } from './clustering.js';
 export type { CleanOptions } from './cleaning.js';
 export type { HudiSavepoint, SavepointOptions } from './savepoints.js';

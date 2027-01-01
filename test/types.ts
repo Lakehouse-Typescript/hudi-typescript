@@ -1,11 +1,20 @@
 // Checked by the compiler alone: what rows look like, and what is refused.
 import { createTable, inferSchema, openTable, s } from 'hudi-typescript';
-import type { HudiTable, RowMerge } from 'hudi-typescript';
+import type { BuilderRow, Builders, BuilderWriteRow, HudiTable, RowMerge } from 'hudi-typescript';
 import type { RecordBatch, Schema } from 'arrow-typescript';
 import { arrowSchema, scanArrow } from 'hudi-typescript/arrow';
 
 type Same<Left, Right> = [Left, Right] extends [Right, Left] ? { [Key in keyof Left | keyof Right]: 1 } extends { [Key in keyof Left & keyof Right]: 1 } ? true : false : false;
 function is<Expected>() {return <Value>(_value: Value, _same: Same<Value, Expected>): void => {};}
+
+const fields = { id: s.long(), note: s.string().nullable() } satisfies Builders;
+declare const read: BuilderRow<typeof fields>;
+is<{ id: bigint; note: string | null }>()(read, true);
+const input: BuilderWriteRow<typeof fields> = { id: 1 };
+void input;
+// @ts-expect-error Writes require the key even when nullable fields are omitted.
+const invalid: BuilderWriteRow<typeof fields> = {};
+void invalid;
 
 const schema = s.struct({
   id: s.string(), n: s.long(), fare: s.decimal(10, 2).nullable(), tags: s.array(s.string()), at: s.timestamp(), place: s.struct({ zip: s.string().nullable() }), points: s.vector(3, 'double'),
