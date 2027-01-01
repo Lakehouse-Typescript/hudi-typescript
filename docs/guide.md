@@ -61,7 +61,7 @@ rows; it is checked against the table.
 | `recordIndex` | Keeps an index from each key to its file, for fast updates and lookups in big tables. |
 | `changeDataCapture` | Keeps the rows before and after each change, for fast `changes()`. |
 | `uniqueKeys` | Says that each key has one row, so that filters on keys go through the indexes. |
-| `hiveStylePartitioning` | Names folders `city=paris` rather than `paris`. |
+| `hiveStylePartitioning` | Adds the field name, turning `paris` into `city=paris`. |
 | `tableVersion` | `9`, the default, for Hudi 1.1 and later, or `8` for Hudi 1.0. |
 
 Any Hudi setting goes in by its own name. Settings in `createTable()` and
@@ -112,7 +112,7 @@ and `changes()` capture their options on the first `next()`. The original
 as the iterator yields it, so a generator can reuse one key object.
 
 A filter has one of three forms. The first two also skip partitions, files, and
-row groups that hold no matching row.
+row groups outside the filter’s range.
 
 ```ts
 // SQL
@@ -142,7 +142,7 @@ SQL filters take `=`, `<>`, `<`, `<=`, `>`, `>=`, `in`, `between`, `like`,
 
 In an object filter, `in` and `not-in` treat `null`, `undefined` and empty array
 slots as SQL `NULL`. For example, `{ column: 'fare', op: 'not-in', values: [4, null] }`
-matches no rows. The same rule applies to `update()` and `delete()`.
+returns an empty result. The same rule applies to `update()` and `delete()`.
 
 On a Copy-on-Write table, `await trips.planBaseFiles()` lists the live files
 at `trips.instant`, sorted by table-relative path. Each entry includes the
@@ -151,7 +151,7 @@ partition, file ID, write instant and size in bytes. Use
 Keep the source files available until downstream readers finish. On a
 Merge-on-Read table, use `scan()` to apply the log records.
 
-Column vectors are the fastest way to read. Columns without nulls can be typed
+Column vectors are the fastest way to read. Columns with a value in every row can be typed
 arrays:
 
 ```ts
@@ -284,8 +284,8 @@ Use synchronous callbacks for row operations. Return `true` or `false` from
 columns to change. Filters and updates each receive a fresh copy of the row,
 so an update applies only the fields you return.
 
-If a merge-on-read update or delete needs to rewrite a file instead of
-appending to its log, the writer reuses the `where` and `values` results it
+When a merge-on-read update or delete switches from a log append to a
+file rewrite, the writer reuses the `where` and `values` results it
 already computed. A commit conflict can still retry the write and run the
 callbacks again on the latest rows.
 
@@ -398,7 +398,7 @@ for await (const { op, before, after, completionTime } of now.changes({ since: '
 If rows share a key, deleting one still produces a delete event. A move between
 partitions produces a delete followed by an insert. When `changes()` compares
 files, it uses the commit sequence numbers to identify rows that stayed the
-same. Without meta columns it compares the full values, even if you select
+same. When you omit meta columns it compares the full values, even if you select
 only a few columns.
 
 If several rows with one key change in the same file group, the reader pairs

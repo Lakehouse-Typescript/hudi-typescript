@@ -24,7 +24,7 @@ folder, and `MAVEN_MIRROR` for another source of the bundle.
 To time `getAll()` and `IN` filters on an in-memory table, run
 `node parity/filter-speed.mjs` after `npm run build`. Add `--type merge-on-read`
 to include log updates. This benchmark checks the returned rows on every run
-and needs no other engines.
+and runs entirely in Node.js.
 
 Run `node parity/change-page-speed.mjs` to measure planning 100 pages of 100
 commits on a single open timeline. It checks every returned instant with
@@ -64,7 +64,7 @@ Spark 3.5.8 and hudi-rs 0.7.
   give the same rows. 18 of the others have one of the reasons above, and 14
   differ on purpose, as described below.
 - **Filters.** 84,560 filtered reads of the shipped tables, with the metadata
-  table and without, return the rows that the script picks from a full read.
+  table enabled and disabled, return the rows that the script picks from a full read.
 - **Histories.** 160 histories shared with Spark and hudi-rs, 50 of them with
   repeated keys, give the same rows everywhere after each step.
 - **Changed columns.** 120 histories in which this package and Spark change the
