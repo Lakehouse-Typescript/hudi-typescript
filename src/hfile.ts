@@ -1,4 +1,5 @@
-import { parquetReadValues, parquetWriteCompression } from 'parquet-typescript/internal';
+import { parquetCompressors } from 'parquet-typescript/read';
+import { parquetWriteCompression } from 'parquet-typescript/write';
 import { parseBloomFilter } from './bloom-filter.js';
 import type { BloomFilter } from './bloom-filter.js';
 import { compareBytes, decodeUtf8, encodeUtf8, writeUtf8 } from './bytes.js';
@@ -485,7 +486,7 @@ function readBlock(
 }
 
 function decompress(codec: number, bytes: Uint8Array, size: number): Uint8Array {
-  const compressors = parquetReadValues.parquetCompressors;
+  const compressors = parquetCompressors;
   const { GZIP, LZ4, SNAPPY, ZSTD } = compressors as Required<typeof compressors>;
   switch (codecNames[codec]) {
     case 'GZIP':
@@ -973,7 +974,7 @@ class BlockWriter {
 
 function gzip(contents: Uint8Array): Uint8Array {
   const settings = { 'write.parquet.compression-codec': 'gzip' };
-  return parquetWriteCompression.parquetWriteCompression(settings, false).file.compressors!.GZIP!(contents);
+  return parquetWriteCompression(settings, false).file.compressors!.GZIP!(contents);
 }
 
 /** Grows as bytes are appended. Numbers are big-endian. */

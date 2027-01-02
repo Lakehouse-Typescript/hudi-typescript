@@ -1,4 +1,4 @@
-# Hudi TypeScript
+# Hudi TypeScript - Upsert rows and query snapshots in Apache Hudi
 
 Update Apache Hudi records by key, read an earlier snapshot or follow changes since a commit. Write tables in TypeScript or JavaScript on Node.js, Bun or Deno. You can also read them in browsers, Spark or hudi-rs.
 

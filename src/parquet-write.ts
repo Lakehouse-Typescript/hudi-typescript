@@ -1,6 +1,12 @@
 import { isDeepStrictEqual } from 'node:util';
-import { parquetFormat, parquetWriteByte, parquetWriteCompression, parquetWriteFile, parquetWriteFragments } from 'parquet-typescript/internal';
-import type { parquetTypes } from 'parquet-typescript/internal';
+import { parquetCodecs, type SchemaElement } from 'parquet-typescript/format';
+import {
+  appendColumnFragments,
+  ByteWriter,
+  encodeColumnFragment,
+  parquetWriteCompression,
+  ParquetWriter,
+} from 'parquet-typescript/write';
 import { invalid, UnsupportedHudiFeatureError } from './errors.js';
 import { comparator } from './ordering.js';
 import type { Compare } from './ordering.js';
@@ -11,7 +17,6 @@ import { decodeUtf8, encodeUtf8 } from './text.js';
 import { decodeUnscaled } from './values.js';
 import { joinVectors } from './vectors.js';
 
-type SchemaElement = parquetTypes.SchemaElement;
 type Repetition = NonNullable<SchemaElement['repetition_type']>;
 
 function group(name: string, repetition: Repetition, children: readonly SchemaElement[][], more: Partial<SchemaElement> = {}): SchemaElement[] {
@@ -166,7 +171,7 @@ interface Unsettled {
 }
 
 type Totals = { -readonly [Part in keyof ColumnSummary]: ColumnSummary[Part] };
-type Fragment = ReturnType<typeof parquetWriteFragments.encodeColumnFragment>;
+type Fragment = ReturnType<typeof encodeColumnFragment>;
 type Chunk = Fragment['group']['columns'][number];
 
 const usualGroupRows = 122_880;
@@ -202,9 +207,9 @@ const footerKeep = 1 << 16;
 
 /** @internal Writes one Parquet file, row group by row group. */
 export class ParquetFileWriter {
-  private readonly output = new parquetWriteByte.ByteWriter(footerKeep);
+  private readonly output = new ByteWriter(footerKeep);
   private readonly metadata: { key: string; value: string }[] = [];
-  private readonly file: InstanceType<typeof parquetWriteFile.ParquetWriter>;
+  private readonly file: InstanceType<typeof ParquetWriter>;
   private readonly columns: readonly Column[];
   /** Rows that wait for their row group, as the parts that they came in. */
   private waiting: (readonly ColumnVector[])[] = [];
@@ -233,8 +238,8 @@ export class ParquetFileWriter {
     });
     const [root, ...rest] = group(schema.name?.split('.').at(-1) ?? 'hoodie_record', 'REQUIRED', this.columns.map((column) => column.schema.slice(1)));
     const { repetition_type: _, ...message } = root as SchemaElement;
-    this.file = new parquetWriteFile.ParquetWriter({
-      writer: this.output, schema: [message, ...rest], ...parquetWriteCompression.parquetWriteCompression(common, false).file,
+    this.file = new ParquetWriter({
+      writer: this.output, schema: [message, ...rest], ...parquetWriteCompression(common, false).file,
       kvMetadata: this.metadata, createdBy: 'hudi-typescript', version: 1,
     });
   }
@@ -347,7 +352,7 @@ export class ParquetFileWriter {
   }
 
   private addGroup(fragments: readonly Fragment[], rows: number): void {
-    if (parquetWriteFragments.appendColumnFragments(this.file, fragments, rows, 1n << 62n, true) === undefined) {
+    if (appendColumnFragments(this.file, fragments, rows, 1n << 62n, true) === undefined) {
       throw invalid('The rows do not fit into one row group');
     }
     this.written += rows;
@@ -369,7 +374,7 @@ export class ParquetFileWriter {
 
 function encode({ field, schema, properties, write, summary }: Column, values: ColumnVector, rows: number): Fragment {
   const data = write ? Array.from(values, (value) => value === null || value === undefined ? null : write(value)) : values;
-  const fragment = parquetWriteFragments.encodeColumnFragment({
+  const fragment = encodeColumnFragment({
     schema, columns: [{ name: field.name, data: data as unknown[] }], count: rows, properties,
   });
   for (const chunk of fragment.group.columns) {dropUnsafeBounds(chunk);}
@@ -465,7 +470,7 @@ function summarize(summary: Totals, type: HudiType, { meta_data: { statistics, .
 export function parquetCodec(name: string): string {
   const codec = name.trim().toLowerCase();
   const known = codec === '' ? 'uncompressed' : codec;
-  if (!(parquetFormat.parquetCodecs as readonly string[]).some((other) => other.toLowerCase() === known)) {
+  if (!(parquetCodecs as readonly string[]).some((other) => other.toLowerCase() === known)) {
     throw invalid(`hoodie.parquet.compression.codec=${name} is not a Parquet codec`);
   }
   return known;

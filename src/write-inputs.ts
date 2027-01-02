@@ -1,4 +1,4 @@
-import { variantScalar } from 'parquet-typescript/internal';
+import { isVariantScalar } from 'parquet-typescript/variant';
 import { requireSynchronous } from './callbacks.js';
 import { invalid } from './errors.js';
 
@@ -28,7 +28,7 @@ function copyValue(value: unknown, copies: Map<object, unknown>): unknown {
     return result;
   }
   // Parquet freezes its typed scalars and identifies them with a private symbol.
-  if (variantScalar.isVariantScalar(value)) {return value;}
+  if (isVariantScalar(value)) {return value;}
   requireSynchronous(value, 'Write input');
   if (Object.prototype.toString.call(value) !== '[object Object]') {return structuredClone(value);}
   const record: Record<string, unknown> = Object.create(null);

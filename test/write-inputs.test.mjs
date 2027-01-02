@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { variantScalar } from 'parquet-typescript/internal';
+import { isVariantScalar, variantScalar } from 'parquet-typescript/variant';
 import { createTable, MemoryStorage, openTable, s } from '../dist/index.js';
 import { capture } from '../dist/write-inputs.js';
 
@@ -43,12 +43,12 @@ for (const type of ['copy-on-write', 'merge-on-read']) {
   test(type + ' preserves the scalar type of a Variant decimal reused in a patch', async () => {
     const fields = s.struct({ id: s.integer(), data: s.variant() });
     const empty = await createTable(new MemoryStorage(), fields, { type, recordKey: 'id' });
-    const amount = variantScalar.variantScalar({ type: 'decimal', unscaled: 123n, scale: 2 });
+    const amount = variantScalar({ type: 'decimal', unscaled: 123n, scale: 2 });
     const table = await empty.append([{ id: 1, data: { amount } }]);
     const { data } = await table.get(1);
     const updated = await table.update({ values: { data } });
     const result = (await updated.get(1)).data.amount;
-    assert.ok(variantScalar.isVariantScalar(result));
+    assert.ok(isVariantScalar(result));
     assert.deepEqual(result, amount);
   });
 

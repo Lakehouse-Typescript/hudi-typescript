@@ -1,5 +1,16 @@
-import { parquetFooter, parquetReadChunks, parquetReadLayout, parquetSchema, variantShredded } from 'parquet-typescript/internal';
-import type { parquetTypes } from 'parquet-typescript/internal';
+import {
+  parquetListElement,
+  parquetSchema,
+  type ColumnData,
+  type ColumnMetaData,
+  type FileMetaData,
+  type RowGroup,
+  type SchemaElement,
+  type SchemaTree,
+  type Statistics,
+} from 'parquet-typescript/format';
+import { parquetAliases, parseParquetFooter, readParquetChunks } from 'parquet-typescript/read';
+import { parquetVariant } from 'parquet-typescript/variant';
 import { boundConverter } from './column-range.js';
 import { corrupt, HudiError, UnsupportedHudiFeatureError } from './errors.js';
 import type { ColumnSummary } from './parquet-write.js';
@@ -12,12 +23,6 @@ import { decodeUnscaled, defaultValue, floorDiv, requireConverter, same } from '
 import type { Convert } from './values.js';
 import { joinVectors } from './vectors.js';
 
-type SchemaElement = parquetTypes.SchemaElement;
-type SchemaTree = parquetTypes.SchemaTree;
-type FileMetaData = parquetTypes.FileMetaData;
-type ColumnData = parquetTypes.ColumnData;
-type ColumnMetaData = parquetTypes.ColumnMetaData;
-
 /** @internal One column of a batch: an array or typed array with null for missing values. */
 export type ColumnVector = ArrayLike<unknown>;
 
@@ -26,7 +31,7 @@ export interface StoredChunk {
   readonly bytes: Uint8Array;
   /** Where the bytes start in the file. */
   readonly start: number;
-  readonly metadata: Readonly<parquetTypes.ColumnMetaData>;
+  readonly metadata: Readonly<ColumnMetaData>;
 }
 
 /** @internal Random access to the bytes of one file. */
@@ -199,11 +204,11 @@ function isVariant(node: SchemaTree): boolean {
 }
 
 function bindVariant(node: SchemaTree): Bound {
-  const aliases = parquetReadLayout.parquetAliases(node);
+  const aliases = parquetAliases(node);
   return {
     type: 'variant',
     read: (value) => {
-      const { metadata, value: bytes } = variantShredded.parquetVariant(node, value, aliases);
+      const { metadata, value: bytes } = parquetVariant(node, value, aliases);
       return { metadata, value: bytes };
     },
   };
@@ -221,7 +226,7 @@ function bind(node: SchemaTree): Bound {
   if (isVariant(node)) {return bindVariant(node);}
   const { converted_type: converted, logical_type: logical } = element;
   if (converted === 'LIST' || logical?.type === 'LIST') {
-    const item = parquetSchema.parquetListElement(node);
+    const item = parquetListElement(node);
     if (!item) {throw corrupt(`Parquet list ${element.name} has no element`);}
     return bindList(item);
   }
@@ -265,7 +270,7 @@ function leafOf(tree: SchemaTree, path: readonly string[]): SchemaElement | unde
 
 const signed = new Set(['INT32', 'INT64']);
 
-function chunkRange(element: SchemaElement, stored: parquetTypes.Statistics & { readonly nan_count?: bigint | undefined }, rows: number, type: HudiType, creator = ''): ValueRange | undefined {
+function chunkRange(element: SchemaElement, stored: Statistics & { readonly nan_count?: bigint | undefined }, rows: number, type: HudiType, creator = ''): ValueRange | undefined {
   if (stored.null_count === undefined) {return undefined;}
   const nulls = stored.null_count > 0n;
   if (stored.null_count === BigInt(rows)) {return { nulls, values: false };}
@@ -334,7 +339,7 @@ export class ParquetFile {
   private readonly tree: SchemaTree;
 
   private constructor(private readonly source: ByteSource, readonly metadata: FileMetaData, private readonly footerStart: number) {
-    const tree = parquetSchema.parquetSchema({ schema: metadata.schema });
+    const tree = parquetSchema({ schema: metadata.schema });
     this.tree = tree;
     const fields: HudiField[] = [];
     for (const child of tree.children) {
@@ -369,7 +374,7 @@ export class ParquetFile {
       start = footerStart;
       tail = await source.read(start, size);
     }
-    const { metadata } = parquetFooter.parseParquetFooter(tail.subarray(footerStart - start, -8), false, 1 << 30);
+    const { metadata } = parseParquetFooter(tail.subarray(footerStart - start, -8), false, 1 << 30);
     return new ParquetFile(source, metadata, footerStart);
   }
 
@@ -468,11 +473,11 @@ export class ParquetFile {
 
   private async decode(group: RowGroupInfo, names: ReadonlySet<string>, signal?: AbortSignal, retain?: PageRange[]): Promise<Map<string, ColumnData[]>> {
     const { source, physical } = this;
-    const stored = physical.row_groups[group.index] as parquetTypes.RowGroup;
+    const stored = physical.row_groups[group.index] as RowGroup;
     const find = await this.bytes(group, names, signal, retain);
     const schema = selectElements(physical.schema, names);
     const columns = stored.columns.filter((column) => names.has(column.meta_data?.path_in_schema[0] ?? ''));
-    return parquetReadChunks.readParquetChunks({
+    return readParquetChunks({
       file: {
         byteLength: source.size,
         slice(start: number, end = source.size) {

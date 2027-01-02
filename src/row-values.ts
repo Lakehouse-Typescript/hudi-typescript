@@ -1,4 +1,4 @@
-import { variantDecode, variantEncode } from 'parquet-typescript/internal';
+import { decodeVariant, encodeVariant } from 'parquet-typescript/variant';
 import { invalid } from './errors.js';
 import { vectorBytes } from './schema.js';
 import type { HudiField, HudiType, HudiVector } from './schema.js';
@@ -37,7 +37,7 @@ export function valueReader(type: HudiType, copy = false): Convert {
       case 'date': return (value) => formatDate(value as number);
       case 'timestamp_millis': case 'timestamp_ntz_millis': return (value) => (value as bigint) * 1000n;
       case 'time_millis': return (value) => BigInt(value as number) * 1000n;
-      case 'variant': return (value) => variantDecode.decodeVariant(value as { metadata: Uint8Array; value: Uint8Array });
+      case 'variant': return (value) => decodeVariant(value as { metadata: Uint8Array; value: Uint8Array });
       case 'binary': return copy ? copyBytes : same;
       case 'blob': return (value) => readBlob(value, copy);
       default: return same;
@@ -252,7 +252,7 @@ function typeWriter(type: HudiType, path: string): Take {
           return type === 'time_millis' ? Number(micros / 1000n) : micros;
         };
       }
-      case 'variant': return (value) => variantEncode.encodeVariant(value as Parameters<typeof variantEncode.encodeVariant>[0]);
+      case 'variant': return (value) => encodeVariant(value as Parameters<typeof encodeVariant>[0]);
       case 'blob': return takeBlob(expected('a Uint8Array or a blob object'));
       case 'null': return check('null', () => false);
     }
