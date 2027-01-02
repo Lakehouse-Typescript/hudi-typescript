@@ -103,22 +103,60 @@ export function markDeletes(batch: WriteBatch, merger: Merger): void {
  */
 export function mergeDuplicates(batch: WriteBatch, merger: Merger, scope: 'table' | 'partition'): number[] {
   const { keys, partitions, columns, deleted, rows } = batch;
-  const kept = new Map<string, number>();
   const change = (row: number): Change => {
     const own = merger.row(batch.values(row));
     return deleted.has(row) ? { ...own, deleted: true } : own;
   };
+  const winner = (older: number, row: number): number => {
+    const [left, right] = [change(older), change(row)];
+    const result = merger.combine(left, right);
+    if (result === left) {return older;}
+    if (result === right) {return row;}
+    if (result.deleted) {deleted.add(row);} else {deleted.delete(row);}
+    if (result.values) {for (const [index, value] of result.values.entries()) {(columns[index] as unknown[])[row] = value;}}
+    return row;
+  };
+
+  // For large batches with few partitions, reuse record keys instead of
+  // allocating a composite string per row. Bound the preflight map even
+  // when new partitions appear late in the batch.
+  if (scope === 'partition' && rows >= 1024) {
+    const groups = new Map<string, Map<string, number>>();
+    for (const partition of partitions) {
+      if (!groups.has(partition)) {
+        groups.set(partition, new Map());
+        if (groups.size === 64) {break;}
+      }
+    }
+    if (groups.size < 64) {
+      let discarded: Uint8Array | undefined;
+      let count = rows;
+      for (let row = 0; row < rows; row++) {
+        const group = groups.get(partitions[row] as string) as Map<string, number>;
+        const key = keys[row] as string;
+        const older = group.get(key);
+        if (older === undefined) {group.set(key, row); continue;}
+        const kept = winner(older, row);
+        discarded ??= new Uint8Array(rows);
+        discarded[kept === older ? row : older] = 1;
+        if (kept === row) {group.set(key, row);}
+        count--;
+      }
+      // Preserve input order across groups even when a later row wins.
+      const winners = new Array<number>(count);
+      for (let row = 0, out = 0; row < rows; row++) {
+        if (!discarded?.[row]) {winners[out++] = row;}
+      }
+      return winners;
+    }
+  }
+
+  const kept = new Map<string, number>();
   for (let row = 0; row < rows; row++) {
     const key = scope === 'table' ? keys[row] as string : partitionKey(partitions[row] as string, keys[row] as string);
     const older = kept.get(key);
     if (older === undefined) {kept.set(key, row); continue;}
-    const [left, right] = [change(older), change(row)];
-    const result = merger.combine(left, right);
-    if (result === left) {continue;}
-    kept.set(key, row);
-    if (result === right) {continue;}
-    if (result.deleted) {deleted.add(row);} else {deleted.delete(row);}
-    if (result.values) {for (const [index, value] of result.values.entries()) {(columns[index] as unknown[])[row] = value;}}
+    if (winner(older, row) === row) {kept.set(key, row);}
   }
   return kept.size === rows ? Array.from({ length: rows }, (_, row) => row) : [...kept.values()].sort((left, right) => left - right);
 }
